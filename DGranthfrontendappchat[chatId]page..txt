@@ -1,0 +1,2666 @@
+D:\Granth\frontend\app\chat\[chatId]\page.tsx
+"use client";
+
+import { useState, useEffect, useCallback, useRef } from "react";
+import { useRouter, useParams } from "next/navigation";
+import Sidebar from "@/components/Sidebar";
+import Header from "@/components/Header";
+import ChatArea from "@/components/ChatArea";
+import InputBox from "@/components/InputBox";
+import { auth } from "@/firebase";
+import { onAuthStateChanged, User as FirebaseUser, signOut } from "firebase/auth";
+import { FolderGit2, Loader2 } from "lucide-react"; // --- NEW: Icons for Project View
+
+// --- Type Definitions ---
+type BranchInfo = { siblingIds: string[]; currentIndex: number; };
+type Message = { 
+  id?: string; 
+  role: 'user' | 'ai'; 
+  text: string; 
+  isLoading?: boolean; 
+  branchInfo?: BranchInfo;
+  filePreviewUrl?: string;
+  fileName?: string;
+  tool_used?: 'search' | null;
+};
+type Chat = { id: string; title: string; createdAt: any; };
+// --- NEW: Project Type ---
+type Project = { id: string; name: string; tech_stack: string; createdAt: string; };
+
+const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL;
+
+// --- Main Page Component ---
+export default function ChatPage() {
+  const router = useRouter();
+  const params = useParams();
+  const pageChatId = params.chatId as string;
+
+  // --- Core State ---
+  const [user, setUser] = useState<FirebaseUser | null>(null);
+  const [isAuthLoading, setIsAuthLoading] = useState(true);
+  const [isSidebarOpen, setIsSidebarOpen] = useState(true);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  // --- NEW: Mode and Project State ---
+  const [mode, setMode] = useState<'chat' | 'project'>('chat');
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [currentProjectId, setCurrentProjectId] = useState<string | null>(null);
+  const [isProjectLoading, setIsProjectLoading] = useState(true);
+
+  // --- Chat-specific State ---
+  const [chats, setChats] = useState<Chat[]>([]);
+  const [currentChatId, setCurrentChatId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [editingMessage, setEditingMessage] = useState<{ index: number; text: string } | null>(null);
+  const [isResponding, setIsResponding] = useState(false);
+  
+  // --- Authentication and Logout ---
+  const handleLogout = useCallback(async () => {
+    try {
+      await fetch(`${API_BASE_URL}/api/session-logout`, { method: 'POST', credentials: 'include' });
+      await signOut(auth);
+    } catch (error) { console.error("Logout failed:", error); }
+  }, []);
+
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      if (currentUser) { setUser(currentUser); } 
+      else { router.push('/'); }
+    });
+    return () => unsubscribe();
+  }, [router]);
+
+  // --- Data Fetching Hooks ---
+  useEffect(() => {
+    if (!user) return;
+    const searchParams = new URLSearchParams(window.location.search);
+    const oneTimeToken = searchParams.get('token');
+    const uid = searchParams.get('uid');
+    
+    const fetchChats = async (headers?: HeadersInit) => {
+      try {
+        const response = await fetch(`${API_BASE_URL}/api/chats`, { credentials: 'include', headers });
+        if (!response.ok) { handleLogout(); return; }
+        setChats(await response.json());
+      } catch (error) { console.error("Failed to fetch chats", error); }
+    };
+
+    const fetchProjects = async (headers?: HeadersInit) => {
+        setIsProjectLoading(true);
+        try {
+            const response = await fetch(`${API_BASE_URL}/api/projects`, { credentials: 'include', headers });
+            if(response.ok) { setProjects(await response.json()); }
+        } catch (error) { console.error("Failed to fetch projects", error); }
+        finally { setIsProjectLoading(false); }
+    }
+
+    const fetchInitialData = async () => {
+        let headers: HeadersInit | undefined = undefined;
+        if (oneTimeToken && uid) {
+            headers = { 'Authorization': `Bearer ${oneTimeToken}`, 'X-User-ID': uid };
+            router.replace('/chat/new', { scroll: false });
+        }
+        await Promise.all([fetchChats(headers), fetchProjects(headers)]);
+        setIsAuthLoading(false);
+    };
+
+    fetchInitialData();
+  }, [user, handleLogout, router]);
+  
+  useEffect(() => {
+    if (isAuthLoading || !user) return;
+    if (pageChatId && pageChatId !== 'new') {
+      setCurrentChatId(pageChatId);
+      const fetchMessages = async () => {
+        const response = await fetch(`${API_BASE_URL}/api/chats/${pageChatId}`, { credentials: 'include' });
+        if (response.ok) { 
+          setMessages(await response.json());
+          // --- NEW: Ensure mode is 'chat' when a chat is loaded ---
+          setMode('chat');
+          setCurrentProjectId(null);
+        }
+        else { router.push('/chat/new'); }
+      };
+      fetchMessages();
+    } else {
+      setCurrentChatId(null);
+      setMessages([]);
+    }
+  }, [user, pageChatId, isAuthLoading, router]);
+
+  // --- NEW: Handlers for Mode and Project Selection ---
+  const handleSelectMode = (newMode: 'chat' | 'project') => {
+      setMode(newMode);
+      if (newMode === 'project') {
+          // Clear chat context when switching to project mode
+          setCurrentChatId(null);
+          setMessages([]);
+          setCurrentProjectId(null); // Deselect any active project
+          router.push('/chat/new');
+      }
+  };
+
+  const handleSelectProject = (projectId: string) => {
+      setMode('project');
+      setCurrentProjectId(projectId);
+      setCurrentChatId(null);
+      setMessages([]);
+      // In a real app, you would fetch project-specific data/messages here
+  };
+  
+  // --- Chat Action Handlers ---
+  const handleNewChat = () => {
+    abortControllerRef.current?.abort();
+    setIsResponding(false);
+    setMode('chat'); // Ensure we are in chat mode
+    setCurrentProjectId(null);
+    router.push('/chat/new');
+  };
+  const handleSelectChat = (chatId: string) => { router.push(`/chat/${chatId}`); };
+  
+  const handleDeleteChat = async (chatId: string) => {
+    if (!window.confirm("Are you sure you want to delete this chat?")) return;
+    try {
+      await fetch(`${API_BASE_URL}/api/chats/${chatId}`, { method: 'DELETE', credentials: 'include' });
+      setChats(prev => prev.filter(c => c.id !== chatId));
+      if (currentChatId === chatId) { handleNewChat(); }
+    } catch (error) { console.error("Delete failed", error) }
+  };
+
+  const handleStopGeneration = () => {
+    abortControllerRef.current?.abort();
+  };
+
+  // --- NEW: Command Handler for Creating Projects ---
+  const handleProjectCommand = async (prompt: string) => {
+      if (!prompt.trim() || !user) return;
+      setIsResponding(true);
+      try {
+          const response = await fetch(`${API_BASE_URL}/api/projects`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              credentials: 'include',
+              body: JSON.stringify({ prompt })
+          });
+          if (response.ok) {
+              const newProject = await response.json();
+              setProjects(prev => [newProject, ...prev]);
+              handleSelectProject(newProject.id); // Automatically select the new project
+          } else {
+              alert("Failed to create project.");
+          }
+      } catch (error) {
+          console.error("Failed to create project", error);
+          alert("An error occurred while creating the project.");
+      } finally {
+          setIsResponding(false);
+      }
+  };
+
+  // --- MODIFIED: Main Send Handler (Dispatcher) ---
+  const handleSendMessage = async (inputText: string, file: File | null) => {
+      if(mode === 'project') {
+        // In project mode, the input box creates new projects.
+        // File uploads are ignored in project creation mode for now.
+        await handleProjectCommand(inputText);
+        return;
+      }
+
+      // --- Existing Chat Logic ---
+      if ((!inputText.trim() && !file) || !user) return;
+      setIsResponding(true);
+      abortControllerRef.current = new AbortController();
+      const signal = abortControllerRef.current.signal;
+      let userMessage: Message = { role: 'user', text: inputText };
+      if (file) {
+        const isImage = file.type.startsWith("image/");
+        userMessage = { ...userMessage, fileName: file.name, filePreviewUrl: isImage ? URL.ObjectURL(file) : 'document' };
+      }
+      const aiPlaceholder: Message = { role: 'ai', text: '', isLoading: true };
+      setMessages(prev => [...prev, userMessage, aiPlaceholder]);
+      
+      let timeoutId: NodeJS.Timeout | null = null;
+      try {
+        timeoutId = setTimeout(() => abortControllerRef.current?.abort(), 90000);
+        if (file) {
+            const formData = new FormData();
+            formData.append("file", file);
+            formData.append("message", inputText);
+            if (currentChatId) formData.append("chatId", currentChatId);
+            const response = await fetch(`${API_BASE_URL}/api/chat/upload`, { method: 'POST', body: formData, credentials: 'include', signal });
+            if (response.ok) {
+                const data = await response.json();
+                const finalAiMessage: Message = { id: data.aiMessageId, role: 'ai', text: data.response };
+                const finalUserMessage: Message = { ...userMessage, id: data.userMessageId };
+                setMessages(prev => [...prev.slice(0, -2), finalUserMessage, finalAiMessage]);
+                if (!currentChatId) {
+                    const newChat: Chat = { id: data.chatId, title: inputText.substring(0, 50), createdAt: new Date() };
+                    setChats(prev => [newChat, ...prev]);
+                    router.replace(`/chat/${data.chatId}`);
+                }
+            } else { throw new Error("File upload failed"); }
+        } else {
+            const response = await fetch(`${API_BASE_URL}/api/chat`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ message: inputText, chatId: currentChatId }),
+                credentials: 'include',
+                signal
+            });
+            if (!response.body) throw new Error("Response body is null");
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder();
+            let isFirstChunk = true;
+            let aiMessageText = '';
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (timeoutId) clearTimeout(timeoutId);
+                const chunk = decoder.decode(value, { stream: true });
+                if (isFirstChunk && chunk.startsWith('--metadata--')) {
+                    const parts = chunk.split('\n');
+                    const metadataLine = parts[0];
+                    const metadata = JSON.parse(metadataLine.replace('--metadata--', ''));
+                    setMessages(prev => {
+                        const newMessages = [...prev];
+                        newMessages[newMessages.length - 2].id = metadata.userMessageId;
+                        if(metadata.tool_used) { newMessages[newMessages.length - 1].tool_used = metadata.tool_used; }
+                        return newMessages;
+                    });
+                    if (!currentChatId) {
+                        const newChat: Chat = { id: metadata.chatId, title: inputText.substring(0, 50), createdAt: new Date() };
+                        setChats(prev => [newChat, ...prev]);
+                        router.replace(`/chat/${metadata.chatId}`);
+                    }
+                    aiMessageText += parts.slice(1).join('\n');
+                    isFirstChunk = false;
+                } else {
+                    aiMessageText += chunk;
+                }
+                setMessages(prev => {
+                    const newMessages = [...prev];
+                    const lastMessage = newMessages[newMessages.length - 1];
+                    lastMessage.text = aiMessageText;
+                    lastMessage.isLoading = false;
+                    return newMessages;
+                });
+            }
+        }
+      } catch (error: any) {
+        if (error.name === 'AbortError') {
+            setMessages(prev => {
+                const newMessages = [...prev];
+                const lastMessage = newMessages[newMessages.length - 1];
+                if(lastMessage && lastMessage.role === 'ai') {
+                    lastMessage.text = "Request stopped.";
+                    lastMessage.isLoading = false;
+                }
+                return newMessages;
+            });
+        } else {
+            console.error("Sending message failed:", error);
+            const errorResponse: Message = { role: 'ai', text: "Sorry, an error occurred." };
+            setMessages(prev => [...prev.slice(0, -1), errorResponse]);
+        }
+      } finally {
+        if(timeoutId) clearTimeout(timeoutId);
+        setIsResponding(false);
+      }
+  };
+
+  const handleStartEdit = (index: number) => { setEditingMessage({ index, text: messages[index].text }); };
+  const handleCancelEdit = () => { setEditingMessage(null); };
+
+  const handleSaveEdit = async (index: number, newText: string) => {
+    const editedMessage = messages[index];
+    if (!editedMessage.id || !currentChatId) return;
+    setIsResponding(true);
+    const loadingMessage: Message = { role: 'ai', text: '', isLoading: true };
+    setMessages(prev => [...prev.slice(0, index + 1), loadingMessage]);
+    setEditingMessage(null);
+    try {
+        const response = await fetch(`${API_BASE_URL}/api/chat/branch`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ chatId: currentChatId, messageIdToEdit: editedMessage.id, newText: newText }),
+            credentials: 'include',
+        });
+        if (response.ok) { setMessages(await response.json()); }
+        else {
+            const errorResponse: Message = { role: 'ai', text: "Sorry, an error occurred while editing." };
+            setMessages(prev => [...prev.slice(0, -1), errorResponse]);
+        }
+    } catch (error) { console.error("Edit failed:", error); }
+    finally { setIsResponding(false); }
+  };
+
+  const handleNavigateBranch = async (targetMessageId: string) => {
+    if (!currentChatId) return;
+    const response = await fetch(`${API_BASE_URL}/api/chat/navigate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chatId: currentChatId, targetMessageId: targetMessageId }),
+        credentials: 'include',
+    });
+    if (response.ok) { setMessages(await response.json()); }
+    else { alert("Failed to switch conversation version."); }
+  };
+
+  const handleUpdateMessage = (index: number, newText: string) => {
+    setMessages(prevMessages => {
+      const updatedMessages = [...prevMessages];
+      if (updatedMessages[index]) { updatedMessages[index].text = newText; }
+      return updatedMessages;
+    });
+  };
+
+  useEffect(() => {
+    const checkScreenSize = () => setIsSidebarOpen(window.innerWidth >= 768);
+    checkScreenSize();
+    window.addEventListener('resize', checkScreenSize);
+    return () => window.removeEventListener('resize', checkScreenSize);
+  }, []);
+
+  if (isAuthLoading) {
+    return ( <div className="flex h-screen w-full items-center justify-center bg-gray-100 dark:bg-gray-900"><p className="z-10 text-white">Loading...</p></div> );
+  }
+
+  // --- Main Render Logic ---
+  return (
+    <div className="flex h-screen overflow-hidden bg-gray-100 dark:bg-gray-800">
+      <Sidebar 
+        isOpen={isSidebarOpen} setIsOpen={setIsSidebarOpen} 
+        user={user} chats={chats} projects={projects}
+        handleLogout={handleLogout} handleNewChat={handleNewChat} 
+        handleSelectChat={handleSelectChat} handleDeleteChat={handleDeleteChat}
+        handleSelectProject={handleSelectProject} handleSelectMode={handleSelectMode}
+      />
+      {isSidebarOpen && <div onClick={() => setIsSidebarOpen(false)} className="fixed inset-0 z-30 bg-black/50 md:hidden"></div>}
+      <div className="flex flex-col flex-1 min-h-0">
+        <Header user={user} onToggleSidebar={() => setIsSidebarOpen(!isSidebarOpen)} />
+        <div className="relative flex flex-col flex-1 min-h-0 overflow-hidden bg-white dark:bg-gray-900">
+          
+          {/* --- MODIFIED: Conditional Rendering for Chat vs Project View --- */}
+          {mode === 'project' ? (
+            <div className="flex-1 p-8 overflow-y-auto">
+              <div className="max-w-4xl mx-auto">
+                {currentProjectId ? (
+                  // --- Project Workspace View ---
+                  <div>
+                    <h1 className="text-2xl font-bold text-gray-800 dark:text-gray-200">
+                      Workspace for: {projects.find(p => p.id === currentProjectId)?.name}
+                    </h1>
+                    <p className="text-gray-500 mt-2">Project ID: {currentProjectId}</p>
+                    <p className="text-gray-400 mt-8">(This is where the project's chat history and live preview will go)</p>
+                  </div>
+                ) : (
+                  // --- Project Selection / Creation View ---
+                  <div>
+                    <h1 className="text-3xl font-bold mb-4 text-gray-800 dark:text-gray-200">Projects</h1>
+                    <p className="mb-8 text-gray-500 dark:text-gray-400">
+                      Select an existing project from the sidebar, or create a new one by describing it in the input box below.
+                      <br/>
+                      Example: <span className="italic">"Create a new portfolio website using React"</span>
+                    </p>
+                    <h2 className="text-xl font-semibold mb-4">Your Projects</h2>
+                    {isProjectLoading ? (
+                      <div className="flex justify-center"><Loader2 className="animate-spin" /></div>
+                    ) : (
+                      <div className="space-y-4">
+                        {projects.length > 0 ? projects.map(p => (
+                          <div key={p.id} onClick={() => handleSelectProject(p.id)} className="flex justify-between items-center p-4 border dark:border-gray-700 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-800 cursor-pointer">
+                            <div className="flex items-center gap-4">
+                              <FolderGit2 className="text-blue-500" />
+                              <div>
+                                <p className="font-semibold">{p.name}</p>
+                                <p className="text-sm text-gray-500">{p.tech_stack}</p>
+                              </div>
+                            </div>
+                            <p className="text-sm text-gray-400">{new Date(p.createdAt!).toLocaleDateString()}</p>
+                          </div>
+                        )) : (
+                          <p className="text-gray-500">You haven't created any projects yet.</p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : (
+            // --- Default Chat View ---
+            <ChatArea 
+              user={user} 
+              messages={messages} 
+              onStartEdit={handleStartEdit}
+              onSaveEdit={handleSaveEdit}
+              onCancelEdit={handleCancelEdit}
+              editingMessage={editingMessage}
+              onNavigateBranch={handleNavigateBranch}
+              onUpdateMessage={handleUpdateMessage}
+              isResponding={isResponding}
+            />
+          )}
+
+          <InputBox user={user} onSend={handleSendMessage} isResponding={isResponding} onStop={handleStopGeneration} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+D:\Granth\frontend\app\project\[projectId]\page.tsx
+"use client";
+
+import { useEffect } from "react";
+import { useRouter } from "next/navigation";
+import { Loader2 } from "lucide-react";
+
+export default function ProjectWorkspaceRedirectPage() {
+    const router = useRouter();
+
+    useEffect(() => {
+        // Redirect to the new unified interface
+        router.replace('/chat/new');
+    }, [router]);
+
+    return (
+        <div className="flex flex-col flex-1 min-h-screen items-center justify-center bg-white dark:bg-gray-900">
+            <Loader2 className="h-8 w-8 animate-spin text-gray-500" />
+            <h1 className="text-xl font-semibold text-gray-800 dark:text-gray-200 mt-4">Redirecting to Workspace...</h1>
+            <p className="text-gray-500 mt-2">Workspaces are now managed within the main interface.</p>
+        </div>
+    );
+}
+
+D:\Granth\frontend\app\project\page.tsx
+"use client";
+
+import { useState, useEffect } from "react";
+import { useRouter } from "next/navigation";
+import { FolderGit2, Plus, Loader2 } from "lucide-react";
+
+const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL;
+
+type Project = {
+    id: string;
+    name: string;
+    tech_stack: string;
+    createdAt: string;
+};
+
+export default function ProjectsPage() {
+    const [projects, setProjects] = useState<Project[]>([]);
+    const [isLoading, setIsLoading] = useState(true);
+    const [newProjectName, setNewProjectName] = useState("");
+    const [newTechStack, setNewTechStack] = useState("React");
+    const router = useRouter();
+
+    useEffect(() => {
+        fetchProjects();
+    }, []);
+
+    const fetchProjects = async () => {
+        setIsLoading(true);
+        try {
+            const response = await fetch(`${API_BASE_URL}/api/projects`, { credentials: 'include' });
+            if(response.ok) {
+                const data = await response.json();
+                setProjects(data);
+            }
+        } catch (error) {
+            console.error("Failed to fetch projects", error);
+        } finally {
+            setIsLoading(false);
+        }
+    };
+
+    const handleCreateProject = async (e: React.FormEvent) => {
+        e.preventDefault();
+        if (!newProjectName.trim()) return;
+
+        try {
+            const response = await fetch(`${API_BASE_URL}/api/projects`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                credentials: 'include',
+                body: JSON.stringify({ name: newProjectName, tech_stack: newTechStack })
+            });
+            if (response.ok) {
+                const newProject = await response.json();
+                router.push(`/project/${newProject.id}`);
+            } else {
+                alert("Failed to create project.");
+            }
+        } catch (error) {
+            console.error("Failed to create project", error);
+        }
+    };
+
+    return (
+        <div className="flex-1 p-8 bg-white dark:bg-gray-900 overflow-y-auto">
+            <div className="max-w-4xl mx-auto">
+                <h1 className="text-3xl font-bold mb-8 text-gray-800 dark:text-gray-200">Projects</h1>
+
+                <div className="bg-gray-50 dark:bg-gray-800 p-6 rounded-lg border dark:border-gray-700 mb-10">
+                    <h2 className="text-xl font-semibold mb-4">Create New Project</h2>
+                    <form onSubmit={handleCreateProject} className="flex flex-col sm:flex-row gap-4">
+                        <input
+                            type="text"
+                            value={newProjectName}
+                            onChange={(e) => setNewProjectName(e.target.value)}
+                            placeholder="Project Name (e.g., My Portfolio)"
+                            className="flex-1 p-2 border rounded-md dark:bg-gray-700 dark:border-gray-600"
+                        />
+                        <select
+                            value={newTechStack}
+                            onChange={(e) => setNewTechStack(e.target.value)}
+                            className="p-2 border rounded-md dark:bg-gray-700 dark:border-gray-600"
+                        >
+                            <option>React</option>
+                            <option>Python</option>
+                            <option>Next.js</option>
+                            <option>HTML/CSS/JS</option>
+                        </select>
+                        <button type="submit" className="flex items-center justify-center gap-2 bg-blue-600 text-white px-4 py-2 rounded-md hover:bg-blue-700">
+                            <Plus size={18} />
+                            Create
+                        </button>
+                    </form>
+                </div>
+
+                <h2 className="text-xl font-semibold mb-4">Your Projects</h2>
+                {isLoading ? (
+                    <div className="flex justify-center"><Loader2 className="animate-spin" /></div>
+                ) : (
+                    <div className="space-y-4">
+                        {projects.length > 0 ? projects.map(p => (
+                            <div key={p.id} onClick={() => router.push(`/project/${p.id}`)} className="flex justify-between items-center p-4 border dark:border-gray-700 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-800 cursor-pointer">
+                                <div className="flex items-center gap-4">
+                                    <FolderGit2 className="text-blue-500" />
+                                    <div>
+                                        <p className="font-semibold">{p.name}</p>
+                                        <p className="text-sm text-gray-500">{p.tech_stack}</p>
+                                    </div>
+                                </div>
+                                <p className="text-sm text-gray-400">{new Date(p.createdAt!).toLocaleDateString()}</p>
+                            </div>
+                        )) : (
+                            <p className="text-gray-500">You haven't created any projects yet.</p>
+                        )}
+                    </div>
+                )}
+            </div>
+        </div>
+    );
+}
+
+D:\Granth\frontend\app\globals.css
+@import "tailwindcss";
+
+:root {
+  --background: #ffffff;
+  --foreground: #171717;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #0a0a0a;
+    --foreground: #ededed;
+  }
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: Arial, Helvetica, sans-serif;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background-color: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: #888;
+  border-radius: 4px;
+  border: 2px solid var(--background); /* Use your theme's background color for the border */
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: #555;
+}
+
+/* A simple fade-in animation for messages */
+@keyframes fadeIn {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.animate-fade-in {
+  animation: fadeIn 0.3s ease-in-out;
+}
+
+@keyframes pulse-fast {
+  50% {
+    opacity: .3;
+  }
+}
+
+.animate-pulse-fast {
+  animation: pulse-fast 1.5s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+D:\Granth\frontend\app\layout.tsx
+import type { Metadata } from "next";
+import { Geist, Geist_Mono } from "next/font/google";
+import { Inter } from "next/font/google"; // <-- CHANGE 1: Import the Inter font
+import { Providers } from "@/components/providers";
+import "./globals.css";
+
+const geistSans = Geist({
+  variable: "--font-geist-sans",
+  subsets: ["latin"],
+});
+
+const geistMono = Geist_Mono({
+  variable: "--font-geist-mono",
+  subsets: ["latin"],
+});
+
+// --- CHANGE 2: Define the Inter font variable ---
+const inter = Inter({
+  variable: "--font-inter",
+  subsets: ["latin"],
+});
+
+export const metadata: Metadata = {
+  title: "Granth",
+};
+
+export default function RootLayout({
+  children,
+}: {
+  children: React.ReactNode;
+}) {
+  return (
+    <html lang="en" suppressHydrationWarning>
+      <body
+        // --- CHANGE 3: Add the new font to the body class ---
+        className={`${geistSans.variable} ${geistMono.variable} ${inter.variable} antialiased bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-gray-100`}
+      >
+        {/* This script suppresses the React DevTools message */}
+        {process.env.NODE_ENV === 'development' && (
+          <script
+            dangerouslySetInnerHTML={{
+              __html: `
+                if (typeof window.__REACT_DEVTOOLS_GLOBAL_HOOK__ === 'object') {
+                  window.__REACT_DEVTOOLS_GLOBAL_HOOK__.inject = function() {};
+                }
+              `,
+            }}
+          />
+        )}
+        <Providers>
+          {children}
+        </Providers>
+      </body>
+    </html>
+  );
+}
+
+D:\Granth\frontend\app\page.tsx
+"use client";
+
+import { useState, useEffect } from "react";
+import { useRouter } from "next/navigation";
+import Header from "@/components/Header";
+import ChatArea from "@/components/ChatArea";
+import InputBox from "@/components/InputBox";
+import AnimatedBackground from "@/components/AnimatedBackground";
+import { auth, googleProvider } from "@/firebase";
+import { onAuthStateChanged, signInWithPopup } from "firebase/auth";
+
+export default function Home() {
+  const [isAuthLoading, setIsAuthLoading] = useState(true);
+  const router = useRouter();
+
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      // We remove the auto-redirect from here to prevent race conditions.
+      // The only redirect should happen after a successful backend login.
+      if (!currentUser) {
+        setIsAuthLoading(false);
+      }
+    });
+    return () => unsubscribe();
+  }, [router]);
+
+  const handleGoogleLogin = async () => {
+    try {
+      const result = await signInWithPopup(auth, googleProvider);
+      const idToken = await result.user.getIdToken();
+      const uid = result.user.uid; // Get the user's UID
+      
+      const apiUrl = `${process.env.NEXT_PUBLIC_API_BASE_URL}/api/session-login`;
+      
+      const response = await fetch(apiUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id_token: idToken }),
+        credentials: 'include',
+      });
+
+      if (response.ok) {
+        const data = await response.json();
+        if (data.one_time_token) {
+          // THIS IS THE FIX: Pass both the token and the uid in the URL
+          router.push(`/chat/new?token=${data.one_time_token}&uid=${uid}`);
+        } else {
+           console.error('Login succeeded but no one-time token was provided by the backend.');
+        }
+      } else {
+        await auth.signOut();
+        console.error('Backend session login failed.');
+      }
+
+    } catch (error) {
+      if ((error as any).code !== 'auth/popup-closed-by-user') {
+        console.error('Google login failed:', error);
+      }
+    }
+  };
+
+  if (isAuthLoading) {
+    return (
+      <div className="flex h-screen w-full items-center justify-center bg-gray-100 dark:bg-gray-900">
+        <AnimatedBackground />
+        <p className="z-10 text-white">Loading...</p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex flex-col flex-1 h-screen bg-transparent">
+      <AnimatedBackground />
+      <div className="relative z-10 flex flex-col flex-1 h-full">
+        <Header user={null} handleLogin={handleGoogleLogin} />
+        <div className="flex-1 flex items-center justify-center">
+          <div className="flex flex-col items-center gap-6 w-full">
+            <ChatArea user={null} messages={[]} onStartEdit={function (index: number): void {
+              throw new Error("Function not implemented.");
+            } } onSaveEdit={function (index: number, newText: string): void {
+              throw new Error("Function not implemented.");
+            } } onCancelEdit={function (): void {
+              throw new Error("Function not implemented.");
+            } } editingMessage={null} onNavigateBranch={function (targetMessageId: string): void {
+              throw new Error("Function not implemented.");
+            } } />
+            <InputBox user={null} onSend={() => {}} />
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+D:\Granth\frontend\components\AnimatedBackground.tsx
+"use client";
+
+import { useEffect, useRef } from 'react';
+
+// --- Moved classes outside component for performance and clarity ---
+
+// The Neuron Class (Interactive Particles)
+class Neuron {
+  x: number; y: number; size: number; baseX: number; baseY: number; density: number; distance: number = 0;
+  
+  constructor(canvas: HTMLCanvasElement) {
+    this.x = Math.random() * canvas.width;
+    this.y = Math.random() * canvas.height;
+    this.size = Math.random() * 2 + 1;
+    this.baseX = this.x;
+    this.baseY = this.y;
+    this.density = (Math.random() * 30) + 1;
+  }
+
+  draw(ctx: CanvasRenderingContext2D, pointerRadius: number) {
+    const opacity = Math.max(0.05, 1 - this.distance / pointerRadius);
+    ctx.fillStyle = `rgba(0, 200, 255, ${opacity})`;
+    ctx.beginPath();
+    ctx.arc(this.x, this.y, this.size, 0, Math.PI * 2);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  update(pointer: { x: number | null, y: number | null, radius: number }) {
+    if (!pointer.x || !pointer.y) {
+      if (this.x !== this.baseX) { this.x -= (this.x - this.baseX) / 20; }
+      if (this.y !== this.baseY) { this.y -= (this.y - this.baseY) / 20; }
+      this.distance = pointer.radius;
+      return;
+    }
+    const dx = pointer.x - this.x;
+    const dy = pointer.y - this.y;
+    this.distance = Math.sqrt(dx * dx + dy * dy);
+    const forceDirectionX = dx / this.distance;
+    const forceDirectionY = dy / this.distance;
+    const maxDistance = pointer.radius;
+    const force = (maxDistance - this.distance) / maxDistance;
+    const directionX = forceDirectionX * force * this.density;
+    const directionY = forceDirectionY * force * this.density;
+    if (this.distance < pointer.radius) {
+      this.x -= directionX;
+      this.y -= directionY;
+    } else {
+      if (this.x !== this.baseX) { this.x -= (this.x - this.baseX) / 20; }
+      if (this.y !== this.baseY) { this.y -= (this.y - this.baseY) / 20; }
+    }
+  }
+}
+
+// The Dot Class (Constantly Moving Particles)
+class Dot {
+    x: number; y: number; size: number; speedX: number; speedY: number;
+
+    constructor(canvas: HTMLCanvasElement) {
+        this.x = Math.random() * canvas.width;
+        this.y = Math.random() * canvas.height;
+        this.size = Math.random() * 1.5 + 0.5;
+        this.speedX = Math.random() * 0.4 - 0.2;
+        this.speedY = Math.random() * 0.4 - 0.2;
+    }
+    
+    update(canvas: HTMLCanvasElement) {
+        if (this.x > canvas.width || this.x < 0) this.speedX *= -1;
+        if (this.y > canvas.height || this.y < 0) this.speedY *= -1;
+        this.x += this.speedX;
+        this.y += this.speedY;
+    }
+
+    draw(ctx: CanvasRenderingContext2D) {
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.2)';
+        ctx.beginPath();
+        ctx.arc(this.x, this.y, this.size, 0, Math.PI * 2);
+        ctx.fill();
+    }
+}
+
+
+export default function AnimatedBackground() {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const pointer = {
+      x: null as number | null,
+      y: null as number | null,
+      radius: 0
+    };
+
+    const isMobile = window.innerWidth < 768;
+    const numberOfNeurons = isMobile ? 40 : 70;
+    const numberOfDots = isMobile ? 30 : 50;
+    pointer.radius = isMobile ? 120 : 180;
+
+    let neurons: Neuron[] = [];
+    let dots: Dot[] = [];
+
+    const setCanvasSize = () => {
+      canvas.width = window.innerWidth;
+      canvas.height = window.innerHeight;
+    };
+    setCanvasSize();
+
+    const init = () => {
+      neurons = [];
+      dots = [];
+      for (let i = 0; i < numberOfNeurons; i++) {
+        neurons.push(new Neuron(canvas)); // Pass canvas to constructor
+      }
+      for (let i = 0; i < numberOfDots; i++) {
+        dots.push(new Dot(canvas)); // Pass canvas to constructor
+      }
+    };
+    init();
+
+    const connect = () => {
+      const connectDistanceSq = isMobile ? 4000 : 6000;
+      for (let a = 0; a < neurons.length; a++) {
+        for (let b = a; b < neurons.length; b++) {
+          const dx = neurons[a].x - neurons[b].x;
+          const dy = neurons[a].y - neurons[b].y;
+          const distanceSq = dx * dx + dy * dy;
+          if (distanceSq < connectDistanceSq) {
+            const distance = Math.sqrt(distanceSq);
+            const opacityValue = 1 - (distance / Math.sqrt(connectDistanceSq));
+            ctx.strokeStyle = `rgba(0, 150, 255, ${opacityValue * 0.3})`;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(neurons[a].x, neurons[a].y);
+            ctx.lineTo(neurons[b].x, neurons[b].y);
+            ctx.stroke();
+          }
+        }
+      }
+    };
+    
+    let animationFrameId: number;
+    const animate = () => {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      
+      for (const dot of dots) {
+        dot.update(canvas);
+        dot.draw(ctx);
+      }
+      for (const neuron of neurons) {
+        neuron.update(pointer);
+        neuron.draw(ctx, pointer.radius);
+      }
+      connect();
+      
+      animationFrameId = requestAnimationFrame(animate);
+    };
+    animate();
+
+    const updatePointerPosition = (x: number, y: number) => { pointer.x = x; pointer.y = y; };
+    const handleMouseMove = (event: MouseEvent) => updatePointerPosition(event.x, event.y);
+    const handleTouchMove = (event: TouchEvent) => { if (event.touches.length > 0) { updatePointerPosition(event.touches[0].clientX, event.touches[0].clientY); } };
+    const handlePointerOut = () => { pointer.x = null; pointer.y = null; };
+    const handleResize = () => { setCanvasSize(); init(); };
+
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseout', handlePointerOut);
+    window.addEventListener('touchmove', handleTouchMove);
+    window.addEventListener('touchend', handlePointerOut);
+    window.addEventListener('resize', handleResize);
+
+    return () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseout', handlePointerOut);
+      window.removeEventListener('touchmove', handleTouchMove);
+      window.removeEventListener('touchend', handlePointerOut);
+      window.removeEventListener('resize', handleResize);
+      cancelAnimationFrame(animationFrameId);
+    };
+  }, []);
+
+  return <canvas ref={canvasRef} className="fixed top-0 left-0 w-full h-full z-0 bg-gray-900" />;
+}
+
+D:\Granth\frontend\components\ChatArea.tsx
+"use client";
+import { User as FirebaseUser } from "firebase/auth";
+import { User as UserIcon, Pencil, Copy, Check, Loader2, ChevronLeft, ChevronRight, FileText, Globe, Volume2, VolumeX } from "lucide-react";
+import Image from "next/image";
+import ChatAreaBackground from "./ChatAreaBackground";
+import { useState, useEffect } from "react";
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import { remark } from 'remark';
+import strip from 'strip-markdown';
+
+import CodeBlock from "./CodeBlock";
+import SearchStatus from "./SearchStatus";
+
+type BranchInfo = { siblingIds: string[]; currentIndex: number; };
+type Message = { 
+    id?: string; 
+    role: 'user' | 'ai'; 
+    text: string; 
+    isLoading?: boolean; 
+    branchInfo?: BranchInfo;
+    filePreviewUrl?: string;
+    fileName?: string;
+    tool_used?: 'search' | null;
+};
+
+interface ChatAreaProps {
+  user: FirebaseUser | null;
+  messages: Message[];
+  onStartEdit: (index: number) => void;
+  onSaveEdit: (index: number, newText: string) => void;
+  onCancelEdit: () => void;
+  editingMessage: { index: number; text: string } | null;
+  onNavigateBranch: (targetMessageId: string) => void;
+  onUpdateMessage: (index: number, newText: string) => void;
+  isResponding: boolean;
+}
+
+function LoadingIndicator() {
+  return (
+    <div className="flex items-center gap-3 text-gray-600 dark:text-gray-300">
+      <Loader2 size={20} className="animate-spin" />
+      <span className="text-sm font-sans">Thinking...</span>
+    </div>
+  );
+}
+function TypingIndicator() {
+  return (
+    <div className="flex space-x-1 mt-2">
+      <span className="w-2 h-2 bg-gray-500 dark:bg-gray-300 rounded-full animate-bounce [animation-delay:-0.3s]" />
+      <span className="w-2 h-2 bg-gray-500 dark:bg-gray-300 rounded-full animate-bounce [animation-delay:-0.15s]" />
+      <span className="w-2 h-2 bg-gray-500 dark:bg-gray-300 rounded-full animate-bounce" />
+    </div>
+  );
+}
+
+export default function ChatArea({ 
+  user, 
+  messages, 
+  onStartEdit, 
+  onSaveEdit, 
+  onCancelEdit,
+  editingMessage,
+  onNavigateBranch,
+  onUpdateMessage,
+  isResponding,
+}: ChatAreaProps) {
+  
+  const [editText, setEditText] = useState("");
+  const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
+  const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
+  const [indianVoice, setIndianVoice] = useState<SpeechSynthesisVoice | null>(null);
+
+  useEffect(() => {
+    const loadVoices = () => {
+      const voices = window.speechSynthesis.getVoices();
+      const foundVoice = voices.find(voice => voice.lang === 'en-IN');
+      if (foundVoice) {
+        setIndianVoice(foundVoice);
+      }
+    };
+    
+    loadVoices();
+    window.speechSynthesis.onvoiceschanged = loadVoices;
+
+    return () => {
+      window.speechSynthesis.onvoiceschanged = null;
+      window.speechSynthesis.cancel();
+    };
+  }, []);
+
+
+  const handleSpeak = (textToSpeak: string, messageId: string) => {
+    if (speakingMessageId === messageId) {
+      window.speechSynthesis.cancel();
+      setSpeakingMessageId(null);
+      return;
+    }
+
+    if (window.speechSynthesis.speaking) {
+      window.speechSynthesis.cancel();
+    }
+    
+    // --- MODIFIED: Process the text to remove markdown, ESPECIALLY code blocks ---
+    const plainText = String(remark()
+      .use(strip, {
+        // This option completely removes fenced code blocks (```...```) from the output
+        remove: ['code'] 
+      })
+      .processSync(textToSpeak)
+    );
+
+    const utterance = new SpeechSynthesisUtterance(plainText);
+
+    if (indianVoice) {
+      utterance.voice = indianVoice;
+    }
+    
+    utterance.onend = () => {
+      setSpeakingMessageId(null);
+    };
+    
+    setSpeakingMessageId(messageId);
+    window.speechSynthesis.speak(utterance);
+  };
+
+  const handleStartEditing = (index: number, text: string) => { setEditText(text); onStartEdit(index); };
+  const handleSaveClick = (index: number) => { onSaveEdit(index, editText); };
+  const handleCopy = (text: string, messageId: string) => {
+    navigator.clipboard.writeText(text).then(() => {
+      setCopiedMessageId(messageId);
+      setTimeout(() => setCopiedMessageId(null), 2000);
+    });
+  };
+
+  if (messages.length === 0) {
+    if (user) {
+      return (
+        <main className="relative flex-1 flex flex-col items-center justify-center text-center p-4 overflow-hidden font-sans">
+          <ChatAreaBackground />
+          <div className="relative z-10 flex flex-col items-center">
+            <Image src="/logo.png" alt="Granth Logo" width={80} height={80} className="rounded-2xl mb-4" priority />
+            <h1 className="text-2xl sm:text-3xl font-bold text-gray-800 dark:text-gray-200 mb-4">How can I help you today?</h1>
+            <TypingIndicator />
+          </div>
+        </main>
+      );
+    }
+    return (
+      <main className="flex flex-col items-center justify-center text-center p-4 font-sans">
+        <Image src="/logo.png" alt="Granth Logo" width={80} height={80} className="rounded-2xl mb-4" priority />
+        <h1 className="text-3xl font-bold text-gray-800 dark:text-gray-200">Try Granth</h1>
+      </main>
+    );
+  }
+
+  const renderAvatar = (role: string) => (
+    <div className="w-8 h-8 rounded-full flex items-center justify-center flex-shrink-0 bg-gray-200 dark:bg-gray-700">
+      {role === "user" ? <UserIcon size={20} /> : <Image src="/favicon.ico" alt="Granth AI Avatar" width={24} height={24} />}
+    </div>
+  );
+
+  return (
+    <main className="flex-1 overflow-y-auto font-sans">
+      <div className="max-w-4xl mx-auto p-2 sm:p-4 md:p-6 space-y-4">
+        {messages.map((msg, i) => {
+          if (msg.isLoading) {
+            return (
+              <div key={`loading-${i}`} className={`flex items-start gap-2 md:gap-3 animate-fade-in`}>
+                {renderAvatar('ai')}
+                <div className="max-w-lg px-4 py-3 rounded-2xl bg-gray-100 dark:bg-gray-800 shadow-md">
+                  <LoadingIndicator />
+                </div>
+              </div>
+            );
+          }
+          
+          const searchPrefix = "Searching the web for: '";
+          if (msg.role === 'ai' && msg.text.startsWith(searchPrefix)) {
+            const query = msg.text.substring(searchPrefix.length, msg.text.lastIndexOf("'"));
+            return <SearchStatus key={`search-${i}`} query={query} />;
+          }
+
+          const isEditing = editingMessage?.index === i;
+          const hasBranch = msg.branchInfo && msg.branchInfo.siblingIds.length > 1;
+
+          return (
+            <div key={msg.id || i} className="group animate-fade-in">
+                {msg.role === 'ai' && msg.tool_used === 'search' && !isEditing && (
+                    <div className="flex items-center gap-2 pl-12 mb-2 text-xs text-gray-500 dark:text-gray-400">
+                        <Globe size={14} />
+                        <span>Searched the web</span>
+                    </div>
+                )}
+                <div className={`flex items-start gap-2 md:gap-3 ${msg.role === "user" ? "justify-end" : ""}`}>
+                    {msg.role === "ai" && renderAvatar(msg.role)}
+                    {msg.role === "user" && !isEditing && (
+                        <div className="flex-shrink-0 self-center">
+                            <button 
+                              onClick={() => handleStartEditing(i, msg.text)} 
+                              className="p-1.5 rounded-full text-gray-500 hover:bg-gray-200 dark:text-gray-400 dark:hover:bg-gray-700 opacity-0 group-hover:opacity-100 transition-opacity disabled:opacity-0"
+                              disabled={isResponding}
+                            >
+                                <Pencil size={14} />
+                            </button>
+                        </div>
+                    )}
+                    
+                    <div className={`relative flex flex-col min-w-0 max-w-[85%] md:max-w-xl shadow-md overflow-hidden ${
+                        msg.role === "user" 
+                        ? "bg-gray-100 text-gray-800 dark:bg-gray-700 dark:text-gray-50 rounded-3xl rounded-br-lg" 
+                        : "bg-gray-100 text-gray-800 dark:bg-gray-800 dark:text-gray-200 rounded-3xl rounded-bl-lg"
+                    }`}>
+                        {msg.filePreviewUrl && (
+                            <div className="p-2 border-b border-gray-200 dark:border-gray-600">
+                                {msg.filePreviewUrl.startsWith('blob:http') ? (
+                                    <Image src={msg.filePreviewUrl} alt={msg.fileName || "Uploaded image"} width={200} height={200} className="rounded-lg object-cover" style={{height: 'auto'}}/>
+                                ) : (
+                                    <div className="flex items-center gap-2 p-2 bg-gray-200 dark:bg-gray-800 rounded-lg">
+                                        <FileText size={24} />
+                                        <span className="text-sm font-medium">{msg.fileName}</span>
+                                    </div>
+                                )}
+                            </div>
+                        )}
+                        
+                        <div className="table table-fixed w-full">
+                            {isEditing ? (
+                                <div className="flex flex-col gap-3 px-4 py-2 md:px-5 md:py-3">
+                                <textarea
+                                    value={editText}
+                                    onChange={(e) => setEditText(e.target.value)}
+                                    className="w-full p-2 rounded-md bg-gray-300/50 dark:bg-gray-600/80 text-gray-800 dark:text-white focus:outline-none resize-none text-sm md:text-base leading-relaxed"
+                                    rows={Math.max(3, editText.split('\n').length)}
+                                    autoFocus
+                                />
+                                <div className="flex justify-end gap-2">
+                                    <button onClick={onCancelEdit} className="px-3 py-1 text-xs font-semibold rounded-md bg-gray-400/50 hover:bg-gray-400/70 text-gray-800 dark:text-gray-50 transition-colors">Cancel</button>
+                                    <button onClick={() => handleSaveClick(i)} className="px-3 py-1 text-xs font-semibold rounded-md bg-gray-600/50 hover:bg-gray-600/70 text-gray-800 dark:text-gray-50 transition-colors">Submit</button>
+                                </div>
+                                </div>
+                            ) : (
+                                <div className="prose prose-sm dark:prose-invert max-w-none break-words px-4 py-2 md:px-5 md:py-3 prose-p:my-2 prose-headings:my-2 prose-table:my-2 prose-ul:my-2 prose-ol:my-2">
+                                    <ReactMarkdown 
+                                    remarkPlugins={[remarkGfm]}
+                                    components={{
+                                        code({ node, className, children, ...props }) {
+                                        const isInline = node?.position?.start.line === node?.position?.end.line;
+                                        const match = /language-(\w+)/.exec(className || '');
+                                        const codeString = String(children).replace(/\n$/, '');
+                                        
+                                        return !isInline && match ? (
+                                            <div className="not-prose">
+                                                <CodeBlock 
+                                                    language={match[1]} 
+                                                    value={codeString}
+                                                    fullMessageContent={msg.text}
+                                                    onConversionComplete={(newMarkdown) => onUpdateMessage(i, newMarkdown)}
+                                                />
+                                            </div>
+                                        ) : (
+                                            <code className="px-1 py-0.5 bg-gray-200 dark:bg-gray-900 rounded-sm text-sm" {...props}>
+                                                {children}
+                                            </code>
+                                        );
+                                        }
+                                    }}
+                                    >
+                                    {msg.text}
+                                    </ReactMarkdown>
+                                </div>
+                            )}
+                        </div>
+                        
+                        {msg.role === 'ai' && !isEditing && (
+                            <div className="absolute bottom-1 right-1 flex items-center">
+                                <button 
+                                  onClick={() => handleSpeak(msg.text, msg.id || `${i}`)} 
+                                  className="p-1.5 rounded-full text-gray-500 hover:bg-gray-300 dark:text-gray-400 dark:hover:bg-gray-600 opacity-0 group-hover:opacity-100 transition-opacity"
+                                >
+                                    {speakingMessageId === (msg.id || `${i}`) ? <VolumeX size={14} className="text-blue-500" /> : <Volume2 size={14} />}
+                                </button>
+                                <button 
+                                  onClick={() => handleCopy(msg.text, msg.id || `${i}`)} 
+                                  className="p-1.5 rounded-full text-gray-500 hover:bg-gray-300 dark:text-gray-400 dark:hover:bg-gray-600 opacity-0 group-hover:opacity-100 transition-opacity"
+                                >
+                                    {copiedMessageId === (msg.id || `${i}`) ? <Check size={14} className="text-green-500" /> : <Copy size={14} />}
+                                </button>
+                            </div>
+                        )}
+                    </div>
+                    
+                    {msg.role === "user" && renderAvatar(msg.role)}
+                </div>
+
+                {hasBranch && msg.branchInfo && (
+                    <div className={`flex items-center gap-2 mt-1 ${msg.role === 'user' ? 'justify-end pr-12' : 'justify-start pl-12'}`}>
+                        <button 
+                            onClick={() => onNavigateBranch(msg.branchInfo!.siblingIds[msg.branchInfo!.currentIndex - 1])}
+                            disabled={msg.branchInfo.currentIndex === 0}
+                            className="p-1 rounded-md hover:bg-gray-200 dark:hover:bg-gray-700 disabled:opacity-30 disabled:cursor-not-allowed"
+                        >
+                            <ChevronLeft size={16} />
+                        </button>
+                        <span className="text-xs text-gray-500 font-semibold">
+                            {msg.branchInfo.currentIndex + 1} / {msg.branchInfo.siblingIds.length}
+                        </span>
+                        <button 
+                            onClick={() => onNavigateBranch(msg.branchInfo!.siblingIds[msg.branchInfo!.currentIndex + 1])}
+                            disabled={msg.branchInfo.currentIndex >= msg.branchInfo.siblingIds.length - 1}
+                            className="p-1 rounded-md hover:bg-gray-200 dark:hover:bg-gray-700 disabled:opacity-30 disabled:cursor-not-allowed"
+                        >
+                            <ChevronRight size={16} />
+                        </button>
+                    </div>
+                )}
+            </div>
+          );
+        })}
+      </div>
+    </main>
+  );
+}
+
+D:\Granth\frontend\components\ChatAreaBackground.tsx
+"use client";
+
+import { useEffect, useRef } from 'react';
+
+// This Dot class is a simplified version from your main AnimatedBackground
+class Dot {
+  x: number;
+  y: number;
+  size: number;
+  speedX: number;
+  speedY: number;
+  canvasWidth: number;
+  canvasHeight: number;
+
+  constructor(width: number, height: number) {
+    this.canvasWidth = width;
+    this.canvasHeight = height;
+    this.x = Math.random() * this.canvasWidth;
+    this.y = Math.random() * this.canvasHeight;
+    this.size = Math.random() * 1.5 + 0.5;
+    this.speedX = (Math.random() - 0.5) * 0.4;
+    this.speedY = (Math.random() - 0.5) * 0.4;
+  }
+  
+  update() {
+    if (this.x > this.canvasWidth || this.x < 0) this.speedX *= -1;
+    if (this.y > this.canvasHeight || this.y < 0) this.speedY *= -1;
+    this.x += this.speedX;
+    this.y += this.speedY;
+  }
+
+  draw(ctx: CanvasRenderingContext2D) {
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.2)'; // Using the same style as your main background
+    ctx.beginPath();
+    ctx.arc(this.x, this.y, this.size, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+export default function ChatAreaBackground() {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const containerRef = useRef<HTMLDivElement>(null); // Ref for the parent container
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    // We get the container to size our canvas properly
+    const container = containerRef.current?.parentElement; 
+    if (!canvas || !container) return;
+    
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    let dots: Dot[] = [];
+    let animationFrameId: number;
+
+    const setCanvasDimensions = () => {
+      canvas.width = container.clientWidth;
+      canvas.height = container.clientHeight;
+    };
+
+    const init = () => {
+      dots = [];
+      for (let i = 0; i < 50; i++) { // Create 50 small dots
+        dots.push(new Dot(canvas.width, canvas.height));
+      }
+    };
+
+    const animate = () => {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      for (const dot of dots) {
+        dot.update();
+        dot.draw(ctx);
+      }
+      animationFrameId = requestAnimationFrame(animate);
+    };
+
+    const handleResize = () => {
+      setCanvasDimensions();
+      init();
+    };
+
+    setCanvasDimensions();
+    init();
+    animate();
+
+    // Use ResizeObserver to detect if the container size changes
+    const resizeObserver = new ResizeObserver(handleResize);
+    resizeObserver.observe(container);
+
+    return () => {
+      resizeObserver.unobserve(container);
+      cancelAnimationFrame(animationFrameId);
+    };
+  }, []);
+
+  return (
+    <div ref={containerRef} className="absolute inset-0 z-0">
+      <canvas ref={canvasRef} />
+    </div>
+  );
+}
+
+D:\Granth\frontend\components\CodeBlock.tsx
+"use client";
+
+import { useState, useEffect } from "react";
+import { useTheme } from "next-themes";
+import { Copy, Check, ChevronsUpDown, Loader2, Expand, X, Play, Pencil } from "lucide-react";
+import CodeMirror from "@uiw/react-codemirror";
+import { javascript } from "@codemirror/lang-javascript";
+import { python } from "@codemirror/lang-python";
+import { java } from "@codemirror/lang-java";
+import { cpp } from "@codemirror/lang-cpp";
+import { dracula } from "@uiw/codemirror-theme-dracula";
+import { githubLight } from "@uiw/codemirror-theme-github";
+import { EditorView } from "@codemirror/view";
+
+interface CodeBlockProps {
+  language: string;
+  value: string;
+  fullMessageContent: string;
+  onConversionComplete: (newMarkdown: string) => void;
+}
+
+const LANGUAGES = ["JavaScript", "Python", "Java", "C++", "TypeScript", "HTML", "CSS", "SQL"];
+const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL;
+
+const customScrollbarTheme = EditorView.theme({
+  "& .cm-scroller": {
+    "&::-webkit-scrollbar": {
+      width: "6px",
+      height: "6px",
+    },
+    "&::-webkit-scrollbar-thumb": {
+      backgroundColor: "rgba(121, 121, 121, 0.4)",
+      borderRadius: "4px",
+    },
+    scrollbarWidth: "thin",
+    scrollbarColor: "rgba(121,121,121,0.4) transparent",
+  },
+});
+
+export default function CodeBlock({
+  language: initialLanguage,
+  value: initialValue,
+  fullMessageContent,
+  onConversionComplete,
+}: CodeBlockProps) {
+  const [isCopied, setIsCopied] = useState(false);
+  const { theme } = useTheme();
+  const [isMounted, setIsMounted] = useState(false);
+  const [isFullScreen, setIsFullScreen] = useState(false);
+
+  const [currentCode, setCurrentCode] = useState(initialValue);
+  const [currentLanguage, setCurrentLanguage] = useState(initialLanguage);
+  const [isConverting, setIsConverting] = useState(false);
+  const [isRunning, setIsRunning] = useState(false);
+  const [output, setOutput] = useState<string | null>(null);
+  const [stdin, setStdin] = useState("");
+  const [isEditing, setIsEditing] = useState(false);
+
+  useEffect(() => {
+    setIsMounted(true);
+  }, []);
+  useEffect(() => {
+    setCurrentCode(initialValue);
+    setCurrentLanguage(initialLanguage);
+    setOutput(null);
+  }, [initialValue, initialLanguage]);
+
+  const handleCopyCode = () => {
+    navigator.clipboard.writeText(currentCode).then(() => {
+      setIsCopied(true);
+      setTimeout(() => setIsCopied(false), 2000);
+    });
+  };
+
+  const handleLanguageChange = async (event: React.ChangeEvent<HTMLSelectElement>) => {
+    const targetLanguage = event.target.value;
+    if (targetLanguage === currentLanguage) return;
+
+    setIsConverting(true);
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/code/convert`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({
+          full_markdown_content: fullMessageContent,
+          target_language: targetLanguage,
+        }),
+      });
+      if (!response.ok) throw new Error("Failed to convert code");
+      const data = await response.json();
+      onConversionComplete(data.converted_markdown);
+    } catch (error) {
+      console.error("Conversion failed:", error);
+      alert(`Failed to convert code to ${targetLanguage}.`);
+    } finally {
+      setIsConverting(false);
+    }
+  };
+
+  const handleRunCode = async () => {
+    setIsRunning(true);
+    setOutput("Running code...");
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/code/run`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({
+          source_code: currentCode,
+          language: currentLanguage,
+          stdin: stdin,
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        setOutput(`Error: ${data.detail || "An unknown error occurred."}`);
+      } else {
+        setOutput(data.output);
+      }
+    } catch (error) {
+      setOutput("Failed to connect to the execution server.");
+      console.error("Run code failed:", error);
+    } finally {
+      setIsRunning(false);
+    }
+  };
+
+  if (!isMounted) {
+    return <div className="my-2 h-24 w-full bg-gray-200 dark:bg-gray-900 animate-pulse rounded-lg"></div>;
+  }
+
+  const getLanguageExtension = (lang: string) => {
+    const l = lang.toLowerCase();
+    if (l === "javascript" || l === "typescript") return javascript({ jsx: true, typescript: true });
+    if (l === "python") return python();
+    if (l === "java") return java();
+    if (l === "c++") return cpp();
+    return javascript();
+  };
+
+  // --- MODIFIED: The HeaderControls component has been removed for a more integrated and responsive approach. ---
+  // The logic is now placed directly in the return statement below.
+
+  return (
+    <>
+      <div className="relative my-2 text-sm border border-gray-200 dark:border-gray-700 rounded-lg overflow-hidden">
+        {/* --- MODIFIED: Replaced the old header with a new single, wrapping flex container --- */}
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-2 text-xs text-gray-200 bg-gray-800 border-b border-gray-700">
+          {/* Left side controls */}
+          <div className="flex items-center gap-4">
+            <div className="relative">
+              <select
+                value={currentLanguage}
+                onChange={handleLanguageChange}
+                disabled={isConverting || isRunning}
+                className="bg-transparent font-sans pl-1 pr-6 appearance-none focus:outline-none disabled:opacity-50"
+              >
+                <option value={currentLanguage} disabled>{currentLanguage}</option>
+                {LANGUAGES.filter((lang) => lang.toLowerCase() !== currentLanguage.toLowerCase()).map((lang) => (
+                  <option key={lang} value={lang} className="bg-white text-black dark:bg-gray-800 dark:text-gray-200">
+                    {lang}
+                  </option>
+                ))}
+              </select>
+              <ChevronsUpDown size={14} className="absolute right-1 top-1/2 -translate-y-1/2 pointer-events-none" />
+            </div>
+            <button onClick={() => setIsEditing(!isEditing)} className="flex items-center gap-1.5 font-sans">
+              <Pencil size={14} />
+              {isEditing ? "View" : "Edit"}
+            </button>
+          </div>
+          {/* Right side controls */}
+          <div className="flex items-center gap-3">
+            <button
+              onClick={handleRunCode}
+              disabled={isRunning || isConverting}
+              className="flex items-center gap-1.5 font-sans disabled:opacity-50"
+            >
+              {isRunning ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />}
+              {isRunning ? "Running..." : "Run"}
+            </button>
+            <button onClick={handleCopyCode} className="flex items-center gap-1.5 font-sans">
+              {isCopied ? <Check size={14} className="text-green-400" /> : <Copy size={14} />}
+              {isCopied ? "Copied" : "Copy"}
+            </button>
+            <button onClick={() => setIsFullScreen(true)} className="flex items-center gap-1.5 font-sans">
+              <Expand size={14} />
+            </button>
+          </div>
+        </div>
+
+        {isConverting && (
+          <div className="absolute inset-0 bg-black/50 flex items-center justify-center z-10">
+            <Loader2 size={24} className="animate-spin text-white" />
+          </div>
+        )}
+        <div className="w-full overflow-x-auto">
+          <CodeMirror
+            value={currentCode}
+            onChange={(value) => setCurrentCode(value)}
+            theme={theme === "dark" ? dracula : githubLight}
+            extensions={[getLanguageExtension(currentLanguage), customScrollbarTheme]}
+            readOnly={!isEditing}
+            editable={isEditing}
+            style={{
+              fontFamily: "var(--font-geist-mono)",
+              fontSize: "0.875rem",
+              width: "100%",
+            }}
+            basicSetup={{
+              foldGutter: false,
+              dropCursor: false,
+              allowMultipleSelections: false,
+              indentOnInput: false,
+            }}
+          />
+        </div>
+      </div>
+
+      <div className="mt-2 mb-2 grid grid-cols-1 md:grid-cols-2 gap-2">
+        <div className="text-xs font-mono border border-gray-200 dark:border-gray-700 rounded-lg bg-gray-50 dark:bg-black/20">
+          <h4 className="font-sans font-bold text-gray-500 dark:text-gray-400 p-3 border-b border-gray-200 dark:border-gray-700">
+            Input (stdin)
+          </h4>
+          <textarea
+            value={stdin}
+            onChange={(e) => setStdin(e.target.value)}
+            placeholder="Enter input for your code here. Each line is a separate input."
+            className="w-full h-24 p-3 bg-transparent focus:outline-none resize-none text-gray-700 dark:text-gray-300"
+          />
+        </div>
+        <div className="text-xs font-mono border border-gray-200 dark:border-gray-700 rounded-lg bg-gray-50 dark:bg-black/20">
+          <h4 className="font-sans font-bold text-gray-500 dark:text-gray-400 p-3 border-b border-gray-200 dark:border-gray-700">
+            Output
+          </h4>
+          {output !== null ? (
+            <pre className="whitespace-pre-wrap p-3 text-gray-700 dark:text-gray-300">{output}</pre>
+          ) : (
+            <div className="p-3 text-gray-400 font-sans">Run code to see output.</div>
+          )}
+        </div>
+      </div>
+
+      {isFullScreen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm animate-fade-in">
+          <div className="relative flex flex-col w-[95vw] h-[90vh] max-w-6xl border border-gray-700 rounded-lg overflow-hidden bg-white dark:bg-[#282a36]">
+            {/* --- MODIFIED: Applying the same wrapping flex container to the fullscreen view --- */}
+            <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-2 text-xs text-gray-200 bg-gray-800 border-b border-gray-700 flex-shrink-0">
+              {/* Left side controls */}
+              <div className="flex items-center gap-4">
+                <div className="relative">
+                  <select
+                    value={currentLanguage}
+                    onChange={handleLanguageChange}
+                    disabled={isConverting || isRunning}
+                    className="bg-transparent font-sans pl-1 pr-6 appearance-none focus:outline-none disabled:opacity-50"
+                  >
+                    <option value={currentLanguage} disabled>{currentLanguage}</option>
+                    {LANGUAGES.filter((lang) => lang.toLowerCase() !== currentLanguage.toLowerCase()).map((lang) => (
+                      <option key={lang} value={lang} className="bg-white text-black dark:bg-gray-800 dark:text-gray-200">{lang}</option>
+                    ))}
+                  </select>
+                  <ChevronsUpDown size={14} className="absolute right-1 top-1/2 -translate-y-1/2 pointer-events-none" />
+                </div>
+                <button onClick={() => setIsEditing(!isEditing)} className="flex items-center gap-1.5 font-sans">
+                  <Pencil size={14} />
+                  {isEditing ? "View" : "Edit"}
+                </button>
+              </div>
+              {/* Right side controls */}
+              <div className="flex items-center gap-3">
+                <button
+                  onClick={handleRunCode}
+                  disabled={isRunning || isConverting}
+                  className="flex items-center gap-1.5 font-sans disabled:opacity-50"
+                >
+                  {isRunning ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />}
+                  {isRunning ? "Running..." : "Run"}
+                </button>
+                <button onClick={handleCopyCode} className="flex items-center gap-1.5 font-sans">
+                  {isCopied ? <Check size={14} className="text-green-400" /> : <Copy size={14} />}
+                  {isCopied ? "Copied" : "Copy"}
+                </button>
+                <button onClick={() => setIsFullScreen(false)} className="flex items-center gap-1.5 font-sans">
+                  <X size={16} />
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 overflow-auto">
+              <CodeMirror
+                value={currentCode}
+                onChange={(value) => setCurrentCode(value)}
+                theme={theme === "dark" ? dracula : githubLight}
+                extensions={[getLanguageExtension(currentLanguage), customScrollbarTheme]}
+                readOnly={!isEditing}
+                editable={isEditing}
+                style={{
+                  fontFamily: "var(--font-geist-mono)",
+                  fontSize: "0.95rem",
+                  width: "100%",
+                }}
+                height="100%"
+                basicSetup={{
+                  foldGutter: false,
+                  dropCursor: false,
+                  allowMultipleSelections: false,
+                  indentOnInput: false,
+                }}
+              />
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+D:\Granth\frontend\components\CustomInstructionsModal.tsx
+"use client";
+
+import { useState, useEffect } from 'react';
+import { X, Loader2, Plus } from 'lucide-react';
+
+const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL;
+
+interface InstructionPair {
+    id?: string;
+    instruction: string;
+    response: string;
+}
+
+interface CustomInstructionsModalProps {
+    isOpen: boolean;
+    onClose: () => void;
+}
+
+export default function CustomInstructionsModal({ isOpen, onClose }: CustomInstructionsModalProps) {
+    const [instructions, setInstructions] = useState<InstructionPair[]>([]);
+    const [selectedInstruction, setSelectedInstruction] = useState<InstructionPair | null>(null);
+    const [instructionInput, setInstructionInput] = useState('');
+    const [responseInput, setResponseInput] = useState('');
+    const [isLoading, setIsLoading] = useState(false);
+    const [error, setError] = useState('');
+
+    const fetchInstructions = async () => {
+        setIsLoading(true);
+        try {
+            const res = await fetch(`${API_BASE_URL}/api/profile/custom-instructions`, { credentials: 'include' });
+            if (!res.ok) throw new Error("Failed to fetch");
+            const data = await res.json();
+            setInstructions(data);
+        } catch (err) {
+            setError('Failed to load instructions.');
+        } finally {
+            setIsLoading(false);
+        }
+    };
+
+    useEffect(() => {
+        if (isOpen) {
+            fetchInstructions();
+            resetForm();
+        }
+    }, [isOpen]);
+
+    const resetForm = () => {
+        setSelectedInstruction(null);
+        setInstructionInput('');
+        setResponseInput('');
+        setError('');
+    };
+
+    const handleSelectInstruction = (inst: InstructionPair) => {
+        setSelectedInstruction(inst);
+        setInstructionInput(inst.instruction);
+        setResponseInput(inst.response);
+    };
+
+    const handleSave = async () => {
+        setIsLoading(true);
+        setError('');
+        const isUpdating = !!selectedInstruction;
+        const url = isUpdating 
+            ? `${API_BASE_URL}/api/profile/custom-instructions/${selectedInstruction.id}` 
+            : `${API_BASE_URL}/api/profile/custom-instructions`;
+        const method = isUpdating ? 'PUT' : 'POST';
+
+        try {
+            const response = await fetch(url, {
+                method: method,
+                headers: { 'Content-Type': 'application/json' },
+                credentials: 'include',
+                body: JSON.stringify({ instruction: instructionInput, response: responseInput })
+            });
+            if (!response.ok) throw new Error('Failed to save.');
+            
+            await fetchInstructions();
+            resetForm();
+        } catch (err) {
+            setError('Failed to save instruction. Please try again.');
+        } finally {
+            setIsLoading(false);
+        }
+    };
+
+    const handleDelete = async (id: string) => {
+        if (!window.confirm("Are you sure you want to delete this instruction?")) return;
+        setIsLoading(true);
+        try {
+            await fetch(`${API_BASE_URL}/api/profile/custom-instructions/${id}`, { method: 'DELETE', credentials: 'include' });
+            await fetchInstructions();
+            resetForm();
+        } catch (err) {
+            setError("Failed to delete instruction.");
+        } finally {
+            setIsLoading(false);
+        }
+    };
+
+    if (!isOpen) return null;
+
+    return (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm" onClick={onClose}>
+            <div className="relative w-full max-w-4xl h-[90vh] max-h-[700px] bg-white dark:bg-gray-800 rounded-lg shadow-xl m-4 flex flex-col" onClick={e => e.stopPropagation()}>
+                <div className="flex-shrink-0 flex justify-between items-center p-4 border-b dark:border-gray-700">
+                    <h2 className="text-xl font-semibold text-gray-900 dark:text-white">Custom Instructions</h2>
+                    <button onClick={onClose} className="text-gray-400 hover:text-gray-600 dark:hover:text-gray-200">
+                        <X size={24} />
+                    </button>
+                </div>
+
+                <div className="flex-1 flex overflow-hidden">
+                    {/* Left Panel: Saved Instructions */}
+                    <div className="w-1/2 border-r dark:border-gray-700 overflow-y-auto p-4 space-y-2">
+                        <h3 className="text-lg font-medium mb-2 sticky top-0 bg-white/50 dark:bg-gray-800/50 backdrop-blur-sm pb-2">Saved Examples</h3>
+                        {isLoading && !instructions.length ? <div className="flex justify-center"><Loader2 className="animate-spin" /></div> : null}
+                        {instructions.map(inst => (
+                            <div key={inst.id} className={`p-3 rounded-md border cursor-pointer transition-colors ${selectedInstruction?.id === inst.id ? 'bg-blue-50 dark:bg-blue-900/50 border-blue-500' : 'bg-gray-50 dark:bg-gray-900/50 dark:border-gray-700 hover:bg-gray-100 dark:hover:bg-gray-700/50'}`} onClick={() => handleSelectInstruction(inst)}>
+                                <p className="text-sm font-semibold text-gray-700 dark:text-gray-300 truncate">User: {inst.instruction}</p>
+                                <p className="text-sm text-gray-500 dark:text-gray-400 mt-1 truncate">Granth: {inst.response}</p>
+                                <div className="flex gap-2 mt-2">
+                                    <button onClick={(e) => { e.stopPropagation(); handleSelectInstruction(inst); }} className="text-xs text-blue-600 hover:underline">Edit</button>
+                                    <button onClick={(e) => { e.stopPropagation(); inst.id && handleDelete(inst.id); }} className="text-xs text-red-600 hover:underline">Delete</button>
+                                </div>
+                            </div>
+                        ))}
+                    </div>
+
+                    {/* --- MODIFIED: Right panel is restructured to allow scrolling --- */}
+                    <div className="w-1/2 p-6 flex flex-col">
+                        {/* 1. Scrollable form area */}
+                        <div className="flex-1 overflow-y-auto space-y-6 pr-2">
+                            <h3 className="text-lg font-medium">{selectedInstruction ? 'Edit Example' : 'Add New Example'}</h3>
+                            <div>
+                                <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">When I say this...</label>
+                                <textarea
+                                    value={instructionInput}
+                                    onChange={(e) => setInstructionInput(e.target.value)}
+                                    rows={6}
+                                    className="w-full p-2 border border-gray-300 rounded-md dark:bg-gray-700 dark:border-gray-600 dark:text-white focus:ring-2 focus:ring-blue-500"
+                                    placeholder="e.g., Explain this concept like I'm five."
+                                />
+                            </div>
+                            <div>
+                                <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">...Granth should respond like this:</label>
+                                <textarea
+                                    value={responseInput}
+                                    onChange={(e) => setResponseInput(e.target.value)}
+                                    rows={6}
+                                    className="w-full p-2 border border-gray-300 rounded-md dark:bg-gray-700 dark:border-gray-600 dark:text-white focus:ring-2 focus:ring-blue-500"
+                                    placeholder="e.g., Sure, let's break it down in very simple terms!"
+                                />
+                            </div>
+                        </div>
+                        
+                        {/* 2. Sticky footer area for buttons */}
+                        <div className="flex-shrink-0 pt-4">
+                           {error && <p className="text-sm text-red-500 mb-2 text-center">{error}</p>}
+                           <div className="flex justify-between items-center">
+                                <button onClick={resetForm} className="px-4 py-2 text-sm font-medium text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-md">
+                                    <Plus size={16} className="inline mr-1" /> New
+                                </button>
+                                <button onClick={handleSave} disabled={isLoading || !instructionInput || !responseInput} className="px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-md hover:bg-blue-700 disabled:bg-blue-400 flex items-center gap-2">
+                                    {isLoading && <Loader2 size={16} className="animate-spin" />}
+                                    {selectedInstruction ? 'Update' : 'Save'}
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    );
+}
+
+D:\Granth\frontend\components\Header.tsx
+"use client";
+
+import { useState, useRef, useEffect } from "react";
+import { Share2, Menu, MoreHorizontal, Flag, Sun, Moon } from "lucide-react";
+import { User as FirebaseUser } from "firebase/auth";
+import { useTheme } from "next-themes"; // Import the hook from next-themes
+
+interface HeaderProps {
+  user: FirebaseUser | null;
+  onToggleSidebar?: () => void;
+  handleLogin?: () => Promise<void>;
+}
+
+export default function Header({ user, onToggleSidebar, handleLogin }: HeaderProps) {
+  const [isMenuOpen, setIsMenuOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const { theme, setTheme } = useTheme(); // Get theme state and setter from next-themes
+
+  const toggleTheme = () => {
+    setTheme(theme === 'dark' ? 'light' : 'dark');
+  };
+
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
+        setIsMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleClickOutside);
+    return () => document.removeEventListener("mousedown", handleClickOutside);
+  }, [menuRef]);
+
+  // The rest of the component's JSX remains exactly the same.
+  if (!user) {
+    return (
+      <header className="flex items-center justify-end px-4 py-3 sticky top-0 z-10">
+        <div className="flex items-center gap-2">
+          <button onClick={toggleTheme} className="p-2 rounded-full text-gray-500 hover:bg-gray-200 dark:text-gray-400 dark:hover:bg-gray-700 transition-colors">
+            {theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
+          </button>
+          <button onClick={handleLogin} className="px-4 py-2 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-100 dark:text-gray-200 dark:bg-gray-800 dark:border-gray-700 dark:hover:bg-gray-700 transition-colors shadow-sm">
+            Sign In
+          </button>
+        </div>
+      </header>
+    );
+  }
+  return (
+    <header className="flex items-center justify-between px-4 py-3 border-b border-gray-200 dark:border-gray-800 bg-white/70 dark:bg-gray-900/70 backdrop-blur-sm sticky top-0 z-10">
+      <div className="flex items-center gap-3">
+        {onToggleSidebar && (
+          <button onClick={onToggleSidebar} className="p-2 rounded-md hover:bg-gray-100 dark:hover:bg-gray-800 md:hidden">
+            <Menu size={20} />
+          </button>
+        )}
+        <h1 className="text-lg font-semibold">Granth</h1>
+      </div>
+      <div className="flex items-center gap-2">
+        <button onClick={toggleTheme} className="p-2 rounded-full text-gray-500 hover:bg-gray-100 dark:text-gray-400 dark:hover:bg-gray-700 transition-colors">
+            {theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
+        </button>
+        <button className="p-2 rounded-md hover:bg-gray-100 dark:hover:bg-gray-800">
+          <Share2 size={18} />
+        </button>
+        <div ref={menuRef} className="relative">
+          <button onClick={() => setIsMenuOpen(!isMenuOpen)} className="p-2 rounded-md hover:bg-gray-100 dark:hover:bg-gray-800">
+            <MoreHorizontal size={18} />
+          </button>
+          {isMenuOpen && (
+            <div className="absolute top-full right-0 mt-2 w-40 bg-white dark:bg-gray-800 rounded-lg shadow-lg border border-gray-200 dark:border-gray-700">
+              <button className="w-full flex items-center gap-2 p-2 text-sm text-left hover:bg-gray-100 dark:hover:bg-gray-700">
+                <Flag size={16} /> Report
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    </header>
+  );
+}
+D:\Granth\frontend\components\InputBox.tsx
+"use client";
+import { useState, useRef, useEffect } from "react";
+// --- NEW: Import Square for the stop icon ---
+import { Send, Mic, PlusCircle, Paperclip, X, MicOff, Square } from "lucide-react";
+import { User as FirebaseUser } from "firebase/auth";
+
+interface InputBoxProps {
+  user: FirebaseUser | null;
+  onSend: (message: string, file: File | null) => void;
+  isResponding: boolean;
+  // --- NEW: Prop for the stop handler ---
+  onStop: () => void;
+}
+
+export default function InputBox({ user, onSend, isResponding, onStop }: InputBoxProps) {
+  const [input, setInput] = useState("");
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [isListening, setIsListening] = useState(false);
+
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const recognitionRef = useRef<SpeechRecognition | null>(null);
+
+  useEffect(() => {
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (SpeechRecognition) {
+      const recognition = new SpeechRecognition();
+      recognition.continuous = false;
+      recognition.lang = 'en-US';
+      recognition.interimResults = false;
+      recognition.onstart = () => setIsListening(true);
+      recognition.onend = () => setIsListening(false);
+      recognition.onresult = (event) => {
+        setInput(event.results[0][0].transcript);
+      };
+      recognition.onerror = (event) => {
+        console.error("Speech recognition error:", event.error);
+        setIsListening(false);
+      };
+      recognitionRef.current = recognition;
+    }
+    return () => {
+      recognitionRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    const textarea = textareaRef.current;
+    if (textarea) {
+      textarea.style.height = 'auto';
+      const scrollHeight = textarea.scrollHeight;
+      textarea.style.height = `${scrollHeight}px`;
+      if (scrollHeight > 160) {
+        textarea.style.overflowY = 'auto';
+      } else {
+        textarea.style.overflowY = 'hidden';
+      }
+    }
+  }, [input]);
+
+  const handleSendClick = () => {
+    if ((!input.trim() && !selectedFile) || !user) return;
+    onSend(input, selectedFile);
+    setInput("");
+    setSelectedFile(null);
+    if (fileInputRef.current) {
+        fileInputRef.current.value = "";
+    }
+  };
+
+  const handleFileChange = (event: React.ChangeEvent<HTMLInputElement>) => {
+    if (event.target.files && event.target.files[0]) {
+      setSelectedFile(event.target.files[0]);
+    }
+  };
+  
+  const handleAddFileClick = () => {
+    fileInputRef.current?.click();
+  };
+  
+  const handleMicClick = () => {
+    if (!recognitionRef.current) {
+        alert("Sorry, your browser does not support voice recognition.");
+        return;
+    }
+    if (isListening) {
+      recognitionRef.current.stop();
+    } else {
+      setInput("");
+      recognitionRef.current.start();
+    }
+  };
+
+  return (
+    <div className="w-full pt-4 pb-8">
+      <div className="max-w-4xl mx-auto px-2 sm:px-4">
+        {/* --- MODIFIED: Show Stop button when responding --- */}
+        {isResponding && (
+          <div className="flex justify-center mb-4">
+            <button
+              onClick={onStop}
+              className="flex items-center gap-2 px-4 py-2 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg shadow-sm hover:bg-gray-50 dark:bg-gray-800 dark:text-gray-300 dark:border-gray-600 dark:hover:bg-gray-700"
+            >
+              <Square size={16} />
+              Stop generating
+            </button>
+          </div>
+        )}
+        <div className="relative flex flex-col p-2 rounded-2xl bg-white dark:bg-gray-800 shadow-2xl border border-black/10 dark:border-white/10">
+          
+          {selectedFile && (
+            <div className="p-2 mb-2 bg-gray-100 dark:bg-gray-700 rounded-lg flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Paperclip size={16} className="text-gray-500" />
+                <span className="text-sm text-gray-700 dark:text-gray-300 truncate">{selectedFile.name}</span>
+              </div>
+              <button onClick={() => setSelectedFile(null)} className="p-1 rounded-full hover:bg-gray-200 dark:hover:bg-gray-600">
+                <X size={16} />
+              </button>
+            </div>
+          )}
+          
+          <div className="flex items-end">
+            <button 
+              onClick={handleAddFileClick}
+              className="p-2 rounded-full text-gray-500 hover:bg-gray-200 dark:hover:bg-gray-700 transition-colors disabled:opacity-50"
+              disabled={!user || isResponding}
+            >
+              <PlusCircle size={20} />
+            </button>
+            <input 
+                type="file"
+                ref={fileInputRef}
+                onChange={handleFileChange}
+                className="hidden"
+                accept="image/*,.pdf,.doc,.docx"
+            />
+
+            <textarea
+              ref={textareaRef}
+              rows={1}
+              className="flex-1 pl-2 pr-20 py-2 resize-none bg-transparent focus:outline-none disabled:cursor-not-allowed max-h-40"
+              placeholder={user ? (isResponding ? "Granth is thinking..." : " Let's Talk...") : "Please log in to start a chat"}
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey && user) {
+                  e.preventDefault();
+                  handleSendClick();
+                }
+              }}
+              disabled={!user || isResponding}
+            />
+            <div className="absolute right-3 bottom-3 flex items-center gap-2">
+              <button 
+                onClick={handleMicClick}
+                className={`p-2 rounded-full text-gray-500 hover:bg-gray-200 dark:hover:bg-gray-700 transition-colors disabled:opacity-50 ${
+                  isListening ? 'bg-red-500/20 text-red-500 animate-pulse' : ''
+                }`} 
+                disabled={!user || isResponding}
+              >
+                {isListening ? <MicOff size={20} /> : <Mic size={20} />}
+              </button>
+              <button
+                onClick={handleSendClick}
+                disabled={(!input.trim() && !selectedFile) || !user || isResponding}
+                className="p-2 rounded-full bg-black text-white hover:bg-gray-800 disabled:bg-gray-300 dark:disabled:bg-gray-600 disabled:cursor-not-allowed transition-colors"
+              >
+                <Send size={20} />
+              </button>
+            </div>
+          </div>
+        </div>
+        <p className="text-center text-xs text-gray-500 dark:text-gray-400 mt-3">
+          Granth can make mistakes. Consider checking important information.
+        </p>
+      </div>
+    </div>
+  );
+}
+D:\Granth\frontend\components\ModeSwitcher.tsx
+"use client";
+
+import { Wrench, MessageSquare, FolderGit2 } from "lucide-react";
+import { useState, useRef, useEffect } from "react";
+
+export type Mode = 'chat' | 'project';
+
+interface ModeSwitcherProps {
+    onModeChange: (mode: Mode) => void;
+}
+
+export default function ModeSwitcher({ onModeChange }: ModeSwitcherProps) {
+    const [isOpen, setIsOpen] = useState(false);
+    const menuRef = useRef<HTMLDivElement>(null);
+
+    useEffect(() => {
+        const handleClickOutside = (event: MouseEvent) => {
+            if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
+                setIsOpen(false);
+            }
+        };
+        document.addEventListener("mousedown", handleClickOutside);
+        return () => document.removeEventListener("mousedown", handleClickOutside);
+    }, []);
+
+    const handleSelect = (mode: Mode) => {
+        onModeChange(mode);
+        setIsOpen(false);
+    };
+
+    return (
+        <div className="relative" ref={menuRef}>
+            <button
+                onClick={() => setIsOpen(!isOpen)}
+                className="flex items-center gap-2 px-3 py-2 text-sm font-medium text-gray-700 dark:text-gray-200 bg-gray-100 dark:bg-gray-800 rounded-md hover:bg-gray-200 dark:hover:bg-gray-700"
+            >
+                <Wrench size={16} />
+                <span>Tools</span>
+            </button>
+
+            {isOpen && (
+                <div className="absolute top-full mt-2 w-48 bg-white dark:bg-gray-800 rounded-md shadow-lg border dark:border-gray-700 z-50">
+                    <button
+                        onClick={() => handleSelect('chat')}
+                        className="w-full flex items-center gap-3 px-4 py-2 text-sm text-left text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700"
+                    >
+                        <MessageSquare size={16} />
+                        <span>Chat</span>
+                    </button>
+                    <button
+                        onClick={() => handleSelect('project')}
+                        className="w-full flex items-center gap-3 px-4 py-2 text-sm text-left text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700"
+                    >
+                        <FolderGit2 size={16} />
+                        <span>Projects</span>
+                    </button>
+                </div>
+            )}
+        </div>
+    );
+}
+
+D:\Granth\frontend\components\providers.tsx
+"use client";
+
+// We've moved the ThemeProvider into its own client component.
+// This is the standard Next.js pattern to avoid hydration errors.
+
+import { ThemeProvider as NextThemesProvider } from 'next-themes';
+import { ReactNode } from 'react';
+
+export function Providers({ children }: { children: ReactNode }) {
+  return (
+    <NextThemesProvider attribute="class" defaultTheme="dark">
+      {children}
+    </NextThemesProvider>
+  );
+}
+
+D:\Granth\frontend\components\SearchStatus.tsx
+"use client";
+
+import { Globe, FileText, Newspaper } from "lucide-react";
+import { useState, useEffect } from "react";
+
+// The list of icons we'll cycle through
+const icons = [
+  <Globe key="globe" size={16} className="text-blue-500" />,
+  <FileText key="file" size={16} className="text-green-500" />,
+  <Newspaper key="news" size={16} className="text-orange-500" />,
+];
+
+interface SearchStatusProps {
+  query: string;
+}
+
+export default function SearchStatus({ query }: SearchStatusProps) {
+  const [currentIconIndex, setCurrentIconIndex] = useState(0);
+
+  // This effect cycles through the icons every 800ms
+  useEffect(() => {
+    const interval = setInterval(() => {
+      setCurrentIconIndex((prevIndex) => (prevIndex + 1) % icons.length);
+    }, 800);
+    return () => clearInterval(interval);
+  }, []);
+
+  return (
+    <div className="flex items-start gap-2 md:gap-3 animate-fade-in pl-12">
+      <div className="flex flex-col gap-2">
+        <div className="flex items-center gap-3 text-sm text-gray-600 dark:text-gray-400">
+          {/* Animate the icon switching with a fade effect */}
+          <div className="w-4 h-4 flex items-center justify-center transition-opacity duration-300">
+             {icons[currentIconIndex]}
+          </div>
+          <span>Searching for: <strong>{`"${query}"`}</strong></span>
+        </div>
+        <div className="w-16 h-1 bg-gray-200 dark:bg-gray-700 rounded-full overflow-hidden">
+            <div className="h-full bg-blue-500 animate-pulse-fast"></div>
+        </div>
+      </div>
+    </div>
+  );
+}
+D:\Granth\frontend\components\Sidebar.tsx
+"use client";
+
+import { useState, useMemo, useRef, useEffect, useCallback } from "react";
+import Image from "next/image";
+import { 
+  MessageSquare, User, MoreHorizontal, 
+  Settings, LifeBuoy, LogOut, Search, Plus, Trash2,
+  FolderGit2 // --- MODIFIED: Icon for Projects
+} from "lucide-react";
+import { User as FirebaseUser } from "firebase/auth";
+import Fuse from 'fuse.js';
+import CustomInstructionsModal from "./CustomInstructionsModal";
+
+type Chat = { 
+  id: string; 
+  title: string;
+  createdAt: any;
+};
+
+// --- NEW: Type definition for Project ---
+type Project = {
+  id: string;
+  name: string;
+  createdAt: any;
+};
+
+interface SidebarProps {
+  isOpen: boolean;
+  setIsOpen: (isOpen: boolean) => void;
+  user: FirebaseUser | null;
+  chats: Chat[];
+  projects: Project[]; // --- NEW ---
+  handleLogout: () => Promise<void>;
+  handleNewChat: () => void;
+  handleSelectChat: (chatId: string) => void;
+  handleDeleteChat: (chatId: string) => void;
+  handleSelectProject: (projectId: string) => void; // --- NEW ---
+  handleSelectMode: (mode: 'chat' | 'project') => void; // --- NEW ---
+}
+
+const groupHistoryByDate = (items: (Chat[] | Project[])) => {
+  const groups = { today: [], yesterday: [], previous: [] };
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const yesterday = new Date(today);
+  yesterday.setDate(yesterday.getDate() - 1);
+  
+  items.forEach(item => {
+    const itemDate = item.createdAt?.toDate ? item.createdAt.toDate() : new Date(item.createdAt);
+    const itemDay = new Date(itemDate.getFullYear(), itemDate.getMonth(), itemDate.getDate());
+    if (itemDay.getTime() === today.getTime()) groups.today.push(item);
+    else if (itemDay.getTime() === yesterday.getTime()) groups.yesterday.push(item);
+    else groups.previous.push(item);
+  });
+  return groups;
+};
+
+
+export default function Sidebar({ 
+    isOpen, setIsOpen, user, chats, projects, handleLogout, 
+    handleNewChat, handleSelectChat, handleDeleteChat,
+    handleSelectProject, handleSelectMode 
+}: SidebarProps) {
+  const [isMenuOpen, setIsMenuOpen] = useState(false);
+  const [isInstructionsModalOpen, setIsInstructionsModalOpen] = useState(false);
+  
+  const [searchTerm, setSearchTerm] = useState("");
+  const [activeChatMenu, setActiveChatMenu] = useState<string | null>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(280);
+  const [isResizing, setIsResizing] = useState(false);
+  const sidebarRef = useRef<HTMLElement>(null);
+  
+  if (!user) {
+    return null;
+  }
+
+  const filteredAndGroupedChats = useMemo(() => {
+    const trimmedSearch = searchTerm.trim();
+    if (!trimmedSearch) return groupHistoryByDate(chats);
+    const fuse = new Fuse(chats, { keys: ['title'], threshold: 0.4, minMatchCharLength: 2 });
+    const results = fuse.search(trimmedSearch);
+    return groupHistoryByDate(results.map(result => result.item));
+  }, [chats, searchTerm]);
+
+  // --- NEW: Memoized grouping for projects ---
+  const groupedProjects = useMemo(() => groupHistoryByDate(projects), [projects]);
+
+  const handleToggleCollapse = () => {
+    const newIsOpenState = !isOpen;
+    setIsOpen(newIsOpenState);
+    if (newIsOpenState) {
+      setWidth(280);
+    }
+  };
+
+  const handleFooterMenuClick = () => {
+    if (!isOpen) {
+      setIsOpen(true);
+      setWidth(280);
+    }
+    setIsMenuOpen(prev => !prev);
+  };
+
+  useEffect(() => { const handleClickOutside = (event: MouseEvent) => { if (menuRef.current && !menuRef.current.contains(event.target as Node)) { setIsMenuOpen(false); } const target = event.target as HTMLElement; if (!target.closest('.chat-menu-container')) { setActiveChatMenu(null); } }; document.addEventListener("mousedown", handleClickOutside); return () => document.removeEventListener("mousedown", handleClickOutside); }, []);
+  const handleMouseMove = useCallback((e: MouseEvent) => { if (isResizing && sidebarRef.current) { const newWidth = e.clientX - sidebarRef.current.getBoundingClientRect().left; if (newWidth > 240 && newWidth < 500) setWidth(newWidth); } }, [isResizing]);
+  const handleMouseUp = useCallback(() => { setIsResizing(false); window.removeEventListener('mousemove', handleMouseMove); window.removeEventListener('mouseup', handleMouseUp); }, [handleMouseMove]);
+  useEffect(() => { if (isResizing) { window.addEventListener('mousemove', handleMouseMove); window.addEventListener('mouseup', handleMouseUp); } return () => { window.removeEventListener('mousemove', handleMouseMove); window.removeEventListener('mouseup', handleMouseUp); }; }, [isResizing, handleMouseMove, handleMouseUp]);
+
+  const renderChatGroup = (title: string, chatGroup: Chat[]) => (
+    chatGroup.length > 0 && (
+      <div>
+        <h3 className="px-3 pt-4 pb-1 text-xs font-semibold text-gray-500 dark:text-gray-400">{title}</h3>
+        {chatGroup.map((chat) => (
+          <div key={chat.id} className="group flex items-center justify-between p-3 rounded-md text-sm cursor-pointer hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors">
+            <div onClick={() => handleSelectChat(chat.id)} className="flex items-center gap-3 truncate flex-1">
+              <MessageSquare size={16} className="text-gray-500 flex-shrink-0" />
+              <span className="truncate">{chat.title}</span>
+            </div>
+            <div className="relative chat-menu-container">
+              <button onClick={() => setActiveChatMenu(activeChatMenu === chat.id ? null : chat.id)} className="p-1 rounded-full opacity-0 group-hover:opacity-100 transition-opacity text-gray-500 hover:bg-gray-300 dark:hover:bg-gray-700"> <MoreHorizontal size={16} /> </button>
+              {activeChatMenu === chat.id && (
+                <div className="absolute top-full right-0 mt-1 w-32 bg-white dark:bg-gray-800 rounded-lg shadow-lg border border-gray-200 dark:border-gray-700 z-10">
+                  <button onClick={() => { handleDeleteChat(chat.id); setActiveChatMenu(null); }} className="w-full flex items-center gap-2 p-2 text-sm text-left hover:bg-gray-100 dark:hover:bg-gray-700 text-red-500"> <Trash2 size={14} /> Delete </button>
+                </div>
+              )}
+            </div>
+          </div>
+        ))}
+      </div>
+    )
+  );
+  
+  // --- NEW: Function to render project groups ---
+  const renderProjectGroup = (title: string, projectGroup: Project[]) => (
+    projectGroup.length > 0 && (
+      <div>
+        <h3 className="px-3 pt-4 pb-1 text-xs font-semibold text-gray-500 dark:text-gray-400">{title}</h3>
+        {projectGroup.map((project) => (
+          <div key={project.id} onClick={() => handleSelectProject(project.id)} className="group flex items-center justify-between p-3 rounded-md text-sm cursor-pointer hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors">
+            <div className="flex items-center gap-3 truncate flex-1">
+              <FolderGit2 size={16} className="text-gray-500 flex-shrink-0" />
+              <span className="truncate">{project.name}</span>
+            </div>
+            {/* Future location for a project options menu */}
+          </div>
+        ))}
+      </div>
+    )
+  );
+  
+  return (
+    <>
+      <div className={`flex h-full fixed md:relative z-40 transition-all duration-300 ease-in-out ${isOpen ? '' : 'md:w-20'} ${!isOpen && '-translate-x-full md:translate-x-0'}`}>
+        <aside ref={sidebarRef} style={{ width: isOpen ? `${width}px` : '80px' }} className="bg-gray-100 dark:bg-gray-950 flex flex-col border-r border-gray-200 dark:border-gray-800 h-full transition-all duration-300 ease-in-out">
+          <div className="flex flex-col h-full overflow-hidden p-2.5">
+            <div className={`flex items-center w-full mb-4 px-1.5 ${isOpen ? 'justify-between' : 'justify-center'}`}>
+              <button onClick={handleToggleCollapse} className="p-2 rounded-full hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors"> <Image src="/logo.png" alt="Granth Logo" width={28} height={28} className="rounded-md" /> </button>
+              {isOpen && (<button onClick={handleNewChat} className="p-2 rounded-full hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors"> <Plus size={20} /> </button>)}
+            </div>
+            
+            {isOpen ? (
+              <div className="flex flex-col flex-1 overflow-hidden transition-opacity duration-200">
+                {/* --- MODIFIED: Tools Section with Project button --- */}
+                <div className="px-1.5 mb-2">
+                  <h3 className="px-3 pt-2 pb-1 text-xs font-semibold text-gray-500 dark:text-gray-400">TOOLS</h3>
+                  <button onClick={() => handleSelectMode('project')} className="w-full flex items-center gap-3 p-3 rounded-md text-sm cursor-pointer hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors">
+                      <FolderGit2 size={16} className="text-gray-500 flex-shrink-0" />
+                      <span className="font-medium">Projects</span>
+                  </button>
+                </div>
+
+                <div className="relative px-1.5 mt-[0.15rem] mb-2">
+                  <Search size={18} className="absolute left-5 top-1/2 -translate-y-1/2 text-gray-500 pointer-events-none" />
+                  <input type="text" placeholder="Search Chats..." value={searchTerm} onChange={(e) => setSearchTerm(e.target.value)} 
+                  className="w-full pl-10 pr-4 py-2.5 text-sm bg-gray-200 dark:bg-gray-800 border border-gray-300 dark:border-gray-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500" />
+                </div>
+                <div className="flex-1 overflow-y-auto -mx-1 pr-1">
+                  {/* --- NEW: Display Project History --- */}
+                  {renderProjectGroup("Today", groupedProjects.today)}
+                  {renderProjectGroup("Yesterday", groupedProjects.yesterday)}
+                  {renderProjectGroup("Previous", groupedProjects.previous)}
+                  
+                  {/* --- Horizontal Line Separator --- */}
+                  {(projects.length > 0 && chats.length > 0) && <hr className="my-4 border-gray-200 dark:border-gray-800"/>}
+
+                  {renderChatGroup("Today", filteredAndGroupedChats.today)}
+                  {renderChatGroup("Yesterday", filteredAndGroupedChats.yesterday)}
+                  {renderChatGroup("Previous", filteredAndGroupedChats.previous)}
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-col items-center gap-4 mt-4">
+                <button onClick={() => handleSelectMode('project')} className="p-3 rounded-full hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors" title="Projects">
+                  <FolderGit2 size={20} />
+                </button>
+                <button onClick={handleNewChat} className="p-3 rounded-full bg-blue-600 text-white hover:bg-blue-700 transition-colors"> <Plus size={20} /> </button>
+              </div>
+            )}
+            
+            <div ref={menuRef} className="relative mt-auto pt-2 border-t border-gray-200 dark:border-gray-800">
+              {isMenuOpen && ( 
+                <div className="absolute bottom-full left-0 right-0 mb-2 p-2 bg-white dark:bg-gray-800 rounded-lg shadow-lg border border-gray-200 dark:border-gray-700 w-full"> 
+                  <div className="flex items-center gap-2 p-2 border-b border-gray-200 dark:border-gray-700 mb-2">
+                    <User size={18} />
+                    <span className="text-sm font-medium truncate">{user.email || "User"}</span>
+                  </div> 
+                  <button 
+                    onClick={() => {
+                      setIsInstructionsModalOpen(true);
+                      setIsMenuOpen(false);
+                    }}
+                    className="w-full flex items-center gap-2 p-2 rounded-md text-sm hover:bg-gray-100 dark:hover:bg-gray-700">
+                    <Settings size={16} /> Custom Instructions
+                  </button> 
+                  <button className="w-full flex items-center gap-2 p-2 rounded-md text-sm hover:bg-gray-100 dark:hover:bg-gray-700"><LifeBuoy size={16} /> Help</button> 
+                  <button onClick={handleLogout} className="w-full flex items-center gap-2 p-2 rounded-md text-sm hover:bg-gray-100 dark:hover:bg-gray-700 text-red-500"><LogOut size={16} /> Logout</button>
+                </div> 
+              )}
+              <button onClick={handleFooterMenuClick} className={`w-full flex items-center gap-3 p-2 rounded-md hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors ${isOpen ? 'justify-between' : 'justify-center'}`}>
+                <div className="flex items-center gap-3 overflow-hidden">
+                  <div className="w-8 h-8 rounded-full bg-gray-300 dark:bg-gray-600 flex items-center justify-center flex-shrink-0">
+                    {user.photoURL ? (<Image src={user.photoURL} alt="User" width={32} height={32} className="rounded-full" />) : (<User size={18} />)}
+                  </div>
+                  {isOpen && <span className="text-sm font-medium truncate">{user.displayName || user.email}</span>}
+                </div>
+                {isOpen && <MoreHorizontal size={18} className="text-gray-500 flex-shrink-0" />}
+              </button>
+            </div>
+          </div>
+        </aside>
+        {isOpen && <div onMouseDown={() => setIsResizing(true)} className="w-1 h-full cursor-col-resize bg-transparent hover:bg-blue-500/20 transition-colors hidden md:block" />}
+      </div>
+      
+      <CustomInstructionsModal isOpen={isInstructionsModalOpen} onClose={() => setIsInstructionsModalOpen(false)} />
+    </>
+  );
+}
+
+D:\Granth\frontend\components\ThemeProvider.tsx
+"use client";
+
+import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
+
+type Theme = 'light' | 'dark';
+
+interface ThemeContextType {
+  theme: Theme;
+  setTheme: (theme: Theme) => void;
+}
+
+const ThemeContext = createContext<ThemeContextType | undefined>(undefined);
+
+export function ThemeProvider({ children }: { children: ReactNode }) {
+  const [theme, setTheme] = useState<Theme>('dark'); // Default to dark
+
+  useEffect(() => {
+    // On initial load, check for a saved theme in localStorage or user's system preference
+    const savedTheme = localStorage.getItem('theme') as Theme | null;
+    const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+    const initialTheme = savedTheme || (prefersDark ? 'dark' : 'light');
+    setTheme(initialTheme);
+  }, []);
+
+  useEffect(() => {
+    // Whenever the theme changes, update localStorage and the <html> element
+    const root = window.document.documentElement;
+    root.classList.remove('light', 'dark');
+    root.classList.add(theme);
+    localStorage.setItem('theme', theme);
+  }, [theme]);
+
+  return (
+    <ThemeContext.Provider value={{ theme, setTheme }}>
+      {children}
+    </ThemeContext.Provider>
+  );
+}
+
+// Custom hook to easily access theme state and functions
+export function useTheme() {
+  const context = useContext(ThemeContext);
+  if (context === undefined) {
+    throw new Error('useTheme must be used within a ThemeProvider');
+  }
+  return context;
+}
+
+D:\Granth\frontend\.env.local
+D:\Granth\frontend\firebase.ts
+D:\Granth\frontend\next-env.d.ts
+/// <reference types="next" />
+/// <reference types="next/image-types/global" />
+/// <reference path="./.next/types/routes.d.ts" />
+
+// NOTE: This file should not be edited
+// see https://nextjs.org/docs/app/api-reference/config/typescript for more information.
+
+
+D:\Granth\frontend\next.config.ts
+import type { NextConfig } from "next";
+
+const nextConfig: NextConfig = {
+  // The headers function is still useful for hiding console warnings
+  async headers() {
+    return [
+      {
+        source: '/(.*)',
+        headers: [
+          {
+            key: 'Cross-Origin-Opener-Policy',
+            value: 'same-origin-allow-popups',
+          },
+        ],
+      },
+    ];
+  },
+  
+  // --- The `rewrites` function has been completely removed ---
+
+  images: {
+    remotePatterns: [
+      {
+        protocol: 'https',
+        hostname: 'lh3.googleusercontent.com',
+        port: '',
+        pathname: '/**',
+      },
+    ],
+  },
+};
+
+
+
+export default nextConfig;
+
+D:\Granth\frontend\postcss.config.mjs
+const config = {
+  plugins: ["@tailwindcss/postcss"],
+};
+
+export default config;
+
+
+D:\Granth\frontend\types.d.ts
+interface Window {
+  SpeechRecognition: typeof SpeechRecognition;
+  webkitSpeechRecognition: typeof SpeechRecognition;
+}

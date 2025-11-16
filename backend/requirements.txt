@@ -1,0 +1,7 @@
+fastapi
+uvicorn
+ollama
+firebase-admin
+python-dotenv
+groq
+python-multipart

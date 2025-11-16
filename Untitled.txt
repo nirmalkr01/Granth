@@ -1,0 +1,56 @@
+
+backend/
+├── main.py                      # FastAPI entry point
+├── routers/
+│   ├── auth.py                  # Firebase login/session endpoints
+│   ├── chat.py                  # Chat streaming + branching endpoints
+│   ├── projects.py              # Project creation & management API
+│   ├── tools/
+│   │   ├── search_tool.py       # Uses Serper.dev for search
+│   │   ├── code_runner.py       # Uses Judge0 for code execution
+│   │   ├── vision_tool.py       # Uses Google Vision API for OCR & file parsing
+│   │   ├── pdf_parser.py        # Handles PDF/DOCX parsing
+│   │   └── summarizer.py        # Summarizes parsed content
+├── utils/
+│   ├── firebase_utils.py        # Firestore operations, token verification
+│   ├── session_manager.py       # JWT cookie handling
+│   ├── llm_handler.py           # Groq chat streaming integration
+│   └── response_models.py       # Pydantic models for Chat/Project/Message
+├── uploads/                     # Temporary uploaded files
+└── requirements.txt
+
+
+
+
+frontend/
+├── app/
+│   ├── page.tsx                 # Landing page (Google Sign-in)
+│   ├── layout.tsx               # Global layout (Theme + Providers)
+│   ├── globals.css              # Theme + scrollbar + animation
+│   ├── chat/
+│   │   └── [chatId]/page.tsx    # Chat interface (main AI + project unified view)
+│   ├── project/
+│   │   ├── page.tsx             # Project dashboard
+│   │   └── [projectId]/page.tsx # Redirects to unified workspace
+│   └── api/                     # (optional) Next.js API layer (if needed)
+│
+├── components/
+│   ├── AnimatedBackground.tsx   # Floating particle background
+│   ├── ChatArea.tsx             # AI chat with markdown, code blocks, TTS, edit/retry
+│   ├── ChatAreaBackground.tsx   # Subtle animated background when no chat
+│   ├── CodeBlock.tsx            # Syntax highlighted + runnable code editor (Judge0)
+│   ├── CustomInstructionsModal.tsx # User-defined instructions storage
+│   ├── Header.tsx               # Navbar + Theme Toggle + Login
+│   ├── InputBox.tsx             # Chat input (mic + file upload + stop generation)
+│   ├── ModeSwitcher.tsx         # Switch between Chat/Project modes
+│   ├── SearchStatus.tsx         # Animated “searching” UI
+│   ├── Sidebar.tsx              # Resizable sidebar (Chats, Projects, User Menu)
+│   ├── ThemeProvider.tsx        # Custom fallback theme context
+│   └── providers.tsx            # next-themes provider wrapper
+│
+├── firebase.ts                  # Firebase client initialization
+├── next.config.ts               # Image domains + headers
+├── postcss.config.mjs           # Tailwind setup
+├── tailwind.config.ts           # Theme & design tokens
+├── types.d.ts                   # Global window SpeechRecognition types
+└── .env.local                   # Environment variables (API base, Firebase keys)

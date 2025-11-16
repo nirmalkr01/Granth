@@ -1,0 +1,55 @@
+# === EXPLICIT SENSITIVE FILES (from your paths) ===
+backend/client_secret_482906283635-f92iq3jiovfr4am6g58pb4htok9lpdjn.apps.googleusercontent.com.json
+backend/granth-d66ae-firebase-adminsdk-fbsvc-aea209ff8e.json
+backend/mimetic-gravity-475016-g3-b1d59eedc5f9.json
+
+# === BACKEND ===
+backend/node_modules/
+backend/.env
+backend/.next/
+backend/out/
+backend/dist/
+backend/firebase.ts
+backend/__pycache__/
+backend/*.pyc
+
+# DO NOT ignore requirements.txt – it’s needed
+# backend/requirements.txt  <-- keep tracked
+
+# === FRONTEND ===
+frontend/node_modules/
+frontend/.env
+frontend/.next/
+frontend/out/
+frontend/dist/
+frontend/firebase.ts
+
+# === ML or other Python code ===
+ml/venv/
+ml/__pycache__/
+ml/*.pyc
+ml/.env
+
+# === Secrets and credentials ===
+*.pem
+*.p12
+*.key
+*.keystore
+*firebase-adminsdk-*.json
+credential.txt
+secrets/
+.env
+.env.*
+!.env.example
+
+# === Logs ===
+*.log
+
+# === OS / IDE ===
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# === Misc ===
+*.tmp
