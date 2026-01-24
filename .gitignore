@@ -51,5 +51,8 @@ Thumbs.db
 .vscode/
 .idea/
 
+# === Kiro Configuration ===
+.kiro/steering/
+
 # === Misc ===
 *.tmp
