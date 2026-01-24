@@ -49,7 +49,7 @@ def _get_full_branch_from_leaf(messages_collection_ref, leaf_message_id):
 
         messages.append(msg_data)
         current_message_id = parent_id
-
+    
     messages.reverse()
     return messages
 
